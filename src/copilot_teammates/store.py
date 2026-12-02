@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS members (
     wake_pending_at REAL,
     active          INTEGER NOT NULL DEFAULT 1,
     created_at      REAL NOT NULL,
+    done_check      TEXT,
+    base            TEXT,
+    reported_at     REAL,
+    turn_started_at REAL,
     PRIMARY KEY (team_id, role)
 );
 CREATE INDEX IF NOT EXISTS members_pane ON members(pane_id) WHERE active = 1;
@@ -64,6 +68,22 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_unread ON messages(team_id, to_role) WHERE delivered_at IS NULL;
 """
 
+# Member columns added after the first release: (name, SQL type). Databases created by an
+# older version get them through ALTER TABLE in Store._migrate.
+MEMBER_MIGRATIONS = (
+    ("done_check", "TEXT"),
+    ("base", "TEXT"),
+    ("reported_at", "REAL"),
+    ("turn_started_at", "REAL"),
+)
+
+# How check_inbox, hooks and the CLI label message kinds ("direct" has no label).
+KIND_LABELS = {
+    "broadcast": "broadcast",
+    "report": "verified report",
+    "idle_notice": "idle notice",
+}
+
 
 @dataclass
 class Member:
@@ -80,12 +100,17 @@ class Member:
     wake_pending_at: float | None
     active: bool
     created_at: float
+    done_check: str | None = None
+    base: str | None = None
+    reported_at: float | None = None
+    turn_started_at: float | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Member":
         d = dict(row)
         d["active"] = bool(d["active"])
-        return cls(**d)
+        known = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 @dataclass
@@ -106,7 +131,8 @@ class Message:
 
     def render(self) -> str:
         ts = time.strftime("%H:%M:%S", time.localtime(self.created_at))
-        tag = " (broadcast)" if self.kind == "broadcast" else ""
+        label = KIND_LABELS.get(self.kind)
+        tag = f" ({label})" if label else ""
         return f"[#{self.id} {ts} from {self.from_role}{tag}]\n{self.body}"
 
 
@@ -128,6 +154,18 @@ class Store:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=15000")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(members)")}
+        for name, typ in MEMBER_MIGRATIONS:
+            if name in have:
+                continue
+            try:
+                self.conn.execute(f"ALTER TABLE members ADD COLUMN {name} {typ}")
+            except sqlite3.OperationalError as e:  # another process added it first
+                if "duplicate column" not in str(e).lower():
+                    raise
 
     def close(self) -> None:
         self.conn.close()
@@ -228,6 +266,23 @@ class Store:
             (pane_id,),
         ).fetchone()
         return Member.from_row(row) if row else None
+
+    # Columns written as given (no COALESCE), so None clears them.
+    _SETTABLE = frozenset({"done_check", "base", "reported_at", "turn_started_at"})
+
+    def set_member_fields(self, team_id: str, role: str, **fields) -> None:
+        bad = set(fields) - self._SETTABLE
+        if bad:
+            raise ValueError(f"cannot set member fields {sorted(bad)}")
+        if not fields:
+            return
+        names = sorted(fields)
+        with self.tx() as c:
+            c.execute(
+                f"UPDATE members SET {', '.join(f'{n}=?' for n in names)}"
+                " WHERE team_id=? AND role=?",
+                (*(fields[n] for n in names), team_id, role),
+            )
 
     def deactivate_member(self, team_id: str, role: str) -> None:
         with self.tx() as c:
@@ -360,6 +415,14 @@ class Store:
             c.execute(
                 "UPDATE members SET wake_pending_at=NULL WHERE team_id=? AND role=?", (team_id, role)
             )
+
+    def has_sent_since(self, team_id: str, from_role: str, to_role: str, since: float) -> bool:
+        """Did ``from_role`` send ``to_role`` any message (any kind) at or after ``since``?"""
+        return self.conn.execute(
+            "SELECT 1 FROM messages WHERE team_id=? AND from_role=? AND to_role=?"
+            " AND created_at>=? LIMIT 1",
+            (team_id, from_role, to_role, since),
+        ).fetchone() is not None
 
     def recent_messages(self, team_id: str, limit: int = 50) -> list[Message]:
         rows = self.conn.execute(

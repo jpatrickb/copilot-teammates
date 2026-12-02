@@ -18,7 +18,7 @@ def setup(monkeypatch):
     return s
 
 
-def test_lifecycle_and_delivery(monkeypatch):
+def test_lifecycle_and_delivery(monkeypatch, fake_adapter):
     s = setup(monkeypatch)
     cfg = Config(mirror_herdr_state=False)
 

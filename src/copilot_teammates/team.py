@@ -11,8 +11,9 @@ from collections.abc import Mapping
 
 from . import worktree as wt
 from .adapters import AdapterError, detect_backend, get_adapter
+from .completion import COMMITS_CHECK, run_done_check, short_head
 from .config import ENV_BACKEND, ENV_HOME, ENV_ROLE, ENV_TEAM, LEAD_ROLE, Config, slugify
-from .store import Member, Store
+from .store import KIND_LABELS, Member, Store
 
 
 STATUS_NOTES = {
@@ -66,7 +67,9 @@ def resolve_identity(store: Store, cwd: str, env: Mapping[str, str] | None = Non
 LEAD_BRIEF = """You are the lead ("first mate") of Copilot team "{team_id}". The human is the captain.
 
 Your job:
-- Turn the human's goals into well-scoped, self-contained tasks and hand them to teammates with spawn_teammate. Keep every teammate supplied with work: when one reports done, review its branch, merge or send follow-ups, and give it the next task if there is one.
+- Turn the human's goals into well-scoped, self-contained tasks and hand them to teammates with spawn_teammate. When a task has an objective finish line, pass it as done_check (a shell command run in the teammate's worktree, exit 0 = done, e.g. "pytest -q tests/test_orders.py"); otherwise the default check requires committed work. Keep every teammate supplied with work: when one reports done, review its branch, merge or send follow-ups, and give it the next task if there is one.
+- Only treat a task as done when a verified report arrives (a message marked "(verified report)", kind "report"): the teammate called report_done and its completion check passed. A plain message saying "done" is not a verified result.
+- An "(idle notice)" (kind "idle_notice") means a teammate ended its turn without a verified report or any message to you; it includes its last words. Follow up once: answer its question, unblock it, or re-scope the task. Don't ignore it, and don't treat it as done.
 - Finished teammates stay alive and idle, ready for follow-up work (they cost nothing while idle). Only call shutdown_teammate or cleanup_team when the human asks you to, or when the human has confirmed the project is wrapped up.
 - Own the high-level picture: architecture, interfaces between teammates, sequencing and merging. Bring the human decisions and trade-offs, not minutiae, and report progress concisely at milestones.
 - Coordinate rather than implement. Do small glue work yourself only when delegating would be slower.
@@ -78,8 +81,16 @@ Team etiquette:
 - Each teammate works on its own branch in its own worktree, so one teammate's files are invisible to another until you merge. When tasks depend on each other, define the shared contract (file names, formats, function signatures) in both task descriptions up front, or sequence them."""
 
 
+def describe_done_check(check: str | None) -> str:
+    if not check or check.strip() == COMMITS_CHECK:
+        return ("your worktree must be clean (everything committed) and your branch must have "
+                "at least one new commit")
+    return f"`{check.strip()}` must exit 0 when run in your worktree"
+
+
 def render_bootstrap(*, team_id: str, role: str, lead: str, task: str, worktree: str,
-                     branch: str, base: str, extra: str | None = None) -> str:
+                     branch: str, base: str, extra: str | None = None,
+                     done_check: str | None = None) -> str:
     extra_block = f"\nAdditional instructions:\n{extra}\n" if extra else ""
     return f"""You are the "{role}" teammate on Copilot team "{team_id}". The team lead is "{lead}".
 
@@ -89,6 +100,7 @@ Your task:
 {task}
 
 Team tools (MCP server "teammates"):
+- report_done(summary): declare your task finished. It runs your completion check ({describe_done_check(done_check)}) and, only if it passes, delivers your summary to "{lead}" as a verified report.
 - send_message(to_role, message): message one teammate. Messages are queued and never interrupt anyone mid-turn.
 - broadcast_message(message): message every teammate.
 - check_inbox(): read and acknowledge your queued messages.
@@ -99,7 +111,8 @@ Protocol:
 - Escalate questions and decisions to "{lead}", not to the human. Ask teammates directly only for facts they own (interfaces, file formats).
 - Other teammates' work lives on their own branches and is not visible in your worktree until the lead merges it. Don't wait for it; agree on the interface and use a stub or fixture if needed.
 - Stay inside your worktree, and never push or touch other branches.
-- When you finish, or need a decision, send_message to "{lead}" with a concise summary (what changed, branch, commit, open questions). Then end your turn; you will be woken when new messages arrive.
+- When you finish, commit your work and call report_done(summary) with a concise summary (what changed, how you verified it, open questions). If the check fails, fix the problem and call report_done again; your task is not done until it passes. Once it passes, end your turn; you will be woken when new messages arrive.
+- Use send_message to "{lead}" only for questions, decisions and coordination, never to announce that you are done. If you stop without a verified report, the lead is told you went idle without reporting.
 {extra_block}
 Start now."""
 
@@ -163,8 +176,10 @@ class Team:
     # ---- spawn -------------------------------------------------------------------------
 
     def spawn_teammate(self, role: str, task: str, branch: str | None = None,
-                       base: str | None = None, cwd: str | None = None) -> dict:
+                       base: str | None = None, cwd: str | None = None, *,
+                       done_check: str | None = None) -> dict:
         cwd = cwd or os.getcwd()
+        done_check = (done_check or "").strip() or None
         role = slugify(role)
         if role == LEAD_ROLE:
             raise TeamError(f"{LEAD_ROLE!r} is reserved for the team lead")
@@ -187,6 +202,7 @@ class Team:
         bootstrap.write_text(render_bootstrap(
             team_id=self.me.team_id, role=role, lead=self.me.role, task=task,
             worktree=str(path), branch=branch, base=base, extra=self.cfg.teammate_instructions,
+            done_check=done_check or self.cfg.done_check,
         ))
         launch = mdir / "launch.sh"
         launch.write_text(self._launch_script(role, path, bootstrap))
@@ -205,10 +221,15 @@ class Team:
             self.me.team_id, role, pane_id=pane_id, backend=self.backend,
             worktree=str(path), branch=branch, task=task, state="starting",
         )
+        # Set per task, so a respawn without done_check falls back to the config default.
+        self.store.set_member_fields(self.me.team_id, role, done_check=done_check, base=base,
+                                     reported_at=None, turn_started_at=None)
         self.store.log_event(self.me.team_id, "spawn", role=role, pane_id=pane_id,
-                             worktree=str(path), branch=branch, by=self.me.role)
+                             worktree=str(path), branch=branch, by=self.me.role,
+                             done_check=done_check)
         return {"role": role, "pane_id": pane_id, "backend": self.backend,
-                "worktree": str(path), "worktree_created": created, "branch": branch, "base": base}
+                "worktree": str(path), "worktree_created": created, "branch": branch, "base": base,
+                "done_check": done_check or self.cfg.done_check}
 
     def _placement(self, adapter) -> tuple[str | None, str]:
         """First teammate goes beside the lead; later ones stack under the newest teammate,
@@ -259,6 +280,49 @@ class Team:
             raise TeamError("no other active teammates to broadcast to")
         return {"sent": out}
 
+    def report_done(self, summary: str) -> dict:
+        """Teammate-only: run the completion check in the caller's worktree and, only if it
+        passes, deliver ``summary`` to the lead as a verified report (kind "report")."""
+        if self.me.role == LEAD_ROLE:
+            raise TeamError("report_done is for teammates; the lead has no one to report to")
+        if not summary.strip():
+            raise TeamError("summary is empty: describe what you changed and how you verified it")
+        m = self._member(self.me.role)
+        if not m.worktree or not Path(m.worktree).is_dir():
+            raise TeamError(f"no worktree recorded for {m.role!r}; cannot run the completion check")
+        check = m.done_check or self.cfg.done_check
+        res = run_done_check(m.worktree, check, m.base, self.cfg.done_check_timeout_sec)
+        head = short_head(m.worktree)
+        self.store.log_event(self.me.team_id, "report_done", role=m.role, passed=res.passed,
+                             check=res.name, exit_code=res.exit_code, commit=head,
+                             output=res.tail(500))
+        if not res.passed:
+            code = "timed out" if res.exit_code is None else f"exit code {res.exit_code}"
+            raise TeamError(
+                f"Completion check failed: {res.name} ({code}). Your report was NOT sent.\n"
+                f"Output (tail):\n{res.output or '(no output)'}\n\n"
+                "Fix this and call report_done again."
+            )
+        body = (
+            f"{summary.strip()}\n\n"
+            f"Branch: {m.branch or '?'} @ {head or '?'}\n"
+            f"Completion check passed: {res.name}"
+        )
+        if res.output:
+            body += f"\n{res.tail(500)}"
+        sent = self.store.send_message(self.me.team_id, m.role, LEAD_ROLE, body, kind="report")
+        self.store.set_member_fields(self.me.team_id, m.role, reported_at=time.time())
+        try:
+            woke = self.maybe_wake(LEAD_ROLE)
+        except (TeamError, AdapterError) as e:
+            woke = f"error: {e}"
+        return {
+            "status": "reported", "check": res.name, "commit": head, "branch": m.branch,
+            "message_id": sent.message_id, "lead_delivery": self._delivery(woke),
+            "next": "Your verified report was delivered to the lead. End your turn now; "
+                    "you will be woken if there is follow-up work.",
+        }
+
     @staticmethod
     def _delivery(woke: str) -> str:
         return {
@@ -270,7 +334,9 @@ class Team:
     def check_inbox(self) -> dict:
         msgs, _ = self.store.take_unread(self.me.team_id, self.me.role, via="check_inbox")
         return {"count": len(msgs), "messages": [
-            {"id": m.id, "from": m.from_role, "kind": m.kind, "body": m.body,
+            {"id": m.id, "from": m.from_role, "kind": m.kind,
+             **({"label": KIND_LABELS[m.kind]} if m.kind in KIND_LABELS else {}),
+             "body": m.body,
              "sent_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.created_at))}
             for m in msgs
         ]}
