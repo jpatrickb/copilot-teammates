@@ -291,3 +291,33 @@ def test_last_assistant_message_parsing(tmp_path):
     long = write_transcript(tmp_path / "long.jsonl", "a" * 3000 + "TAIL")
     out = last_assistant_message(long)
     assert out.endswith("TAIL") and len(out) <= 1510
+
+
+def test_last_assistant_message_waits_for_the_stopping_turn(tmp_path):
+    """Copilot writes the final message ~3ms after starting the agentStop hook."""
+    import json as _json
+    import threading
+    import time as _time
+
+    tr = tmp_path / "events.jsonl"
+
+    def rec(kind, ts, content=None):
+        data = {"content": content} if content is not None else {}
+        return _json.dumps({"type": kind, "timestamp": ts, "data": data}) + "\n"
+
+    tr.write_text(rec("assistant.message", "2026-12-02T05:11:29.376Z", "earlier turn")
+                  + rec("assistant.turn_end", "2026-12-02T05:11:29.549Z"))
+    stop_ms = 1796188292229  # 2026-12-02T05:11:32.229Z
+
+    def late_write():
+        _time.sleep(0.3)
+        with open(tr, "a") as f:
+            f.write(rec("assistant.message", "2026-12-02T05:11:32.226Z", "final answer")
+                    + rec("assistant.turn_end", "2026-12-02T05:11:32.227Z"))
+
+    t = threading.Thread(target=late_write)
+    t.start()
+    assert last_assistant_message(str(tr), stop_ms=stop_ms) == "final answer"
+    t.join()
+    # never-arriving turn: give up after wait_sec and return what is there
+    assert last_assistant_message(str(tr), stop_ms=stop_ms + 60_000, wait_sec=0.2) == "final answer"

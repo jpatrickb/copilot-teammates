@@ -7,6 +7,8 @@ import json
 import os
 import signal
 import subprocess
+import time
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,29 +104,63 @@ def run_done_check(worktree: str, check: str | None, base: str | None,
     return command_check(worktree, check, timeout)
 
 
-def last_assistant_message(transcript_path: str | None,
-                           limit: int = TRANSCRIPT_TAIL_CHARS) -> str:
-    """Text of the last non-empty ``assistant.message`` in a Copilot CLI transcript (JSONL)."""
-    if not transcript_path:
-        return NO_TRANSCRIPT
-    last = None
+def _iso_ms(value) -> float | None:
+    if not isinstance(value, str):
+        return None
     try:
-        with open(Path(transcript_path), encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if "assistant.message" not in line:  # cheap pre-filter; most lines are skipped
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict) or rec.get("type") != "assistant.message":
-                    continue
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+    except ValueError:
+        return None
+
+
+def _scan_transcript(path: Path) -> tuple[str | None, float | None]:
+    """(last non-empty assistant text, timestamp in ms of the last assistant.turn_end)."""
+    last = None
+    turn_end = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "assistant." not in line:  # cheap pre-filter; most lines are skipped
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            kind = rec.get("type")
+            if kind == "assistant.turn_end":
+                turn_end = _iso_ms(rec.get("timestamp")) or turn_end
+            elif kind == "assistant.message":
                 data = rec.get("data")
                 content = data.get("content") if isinstance(data, dict) else None
                 if isinstance(content, str) and content.strip():
                     last = content.strip()
-    except OSError:
+    return last, turn_end
+
+
+def last_assistant_message(transcript_path: str | None,
+                           limit: int = TRANSCRIPT_TAIL_CHARS,
+                           stop_ms: float | None = None,
+                           wait_sec: float = 2.0) -> str:
+    """Text of the last non-empty ``assistant.message`` in a Copilot CLI transcript (JSONL).
+
+    Copilot appends the turn's final message at the same moment it starts the agentStop
+    hook (observed 3 ms apart), so with ``stop_ms`` (the hook payload's timestamp) we wait up
+    to ``wait_sec`` for the ``assistant.turn_end`` of the stopping turn before reading.
+    """
+    if not transcript_path:
         return NO_TRANSCRIPT
+    path = Path(transcript_path)
+    deadline = time.monotonic() + (wait_sec if stop_ms else 0)
+    while True:
+        try:
+            last, turn_end = _scan_transcript(path)
+        except OSError:
+            last, turn_end = None, None
+        caught_up = stop_ms is None or (turn_end is not None and turn_end >= stop_ms - 1000)
+        if caught_up or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
     if last is None:
         return NO_TRANSCRIPT
     return last if len(last) <= limit else "..." + last[-limit:]

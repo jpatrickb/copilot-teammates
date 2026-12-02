@@ -73,7 +73,9 @@ def _idle_notice(store: Store, cfg: Config, me: Identity, member: Member, payloa
     since = member.turn_started_at or member.created_at
     if store.has_sent_since(team, role, LEAD_ROLE, since):
         return False
-    last = last_assistant_message(payload.get("transcriptPath") or payload.get("transcript_path"))
+    stop_ms = payload.get("timestamp")
+    last = last_assistant_message(payload.get("transcriptPath") or payload.get("transcript_path"),
+                                  stop_ms=stop_ms if isinstance(stop_ms, (int, float)) else None)
     store.send_message(team, role, LEAD_ROLE,
                        f"{role} went idle without reporting to you. Its last message was:\n{last}",
                        kind="idle_notice")
