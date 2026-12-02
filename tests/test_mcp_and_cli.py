@@ -58,8 +58,26 @@ def test_mcp_protocol_round_trip(repo, fake_adapter, monkeypatch):
     assert by_id[4]["result"]["structuredContent"]["delivery"].startswith("queued")
     roles = [t["role"] for t in by_id[5]["result"]["structuredContent"]["teammates"]]
     assert roles == ["lead", "dev"]
+    spawn = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "spawn_teammate")
+    assert {"agent", "model", "resume"} <= set(spawn["inputSchema"]["properties"])
+    assert by_id[3]["result"]["structuredContent"]["resumed"] is False
     assert by_id[6]["result"]["isError"] is True
     assert by_id[7]["error"]["code"] == -32601
+
+
+def test_mcp_spawn_passes_agent_model_resume(repo, fake_adapter, monkeypatch):
+    monkeypatch.setenv("TMUX", "x")
+    monkeypatch.setenv("TMUX_PANE", "%lead")
+    server = Server(cwd=str(repo))
+    seen = {}
+    monkeypatch.setattr("copilot_teammates.team.Team.spawn_teammate",
+                        lambda self, *a, **kw: seen.update(args=a, kw=kw) or {"ok": True})
+    server.call_tool("spawn_teammate", {"role": "dev", "task": "t", "agent": "rev",
+                                        "model": "auto", "resume": False})
+    assert seen["kw"]["agent"] == "rev" and seen["kw"]["model"] == "auto"
+    assert seen["kw"]["resume"] is False
+    server.call_tool("spawn_teammate", {"role": "dev", "task": "t"})
+    assert seen["kw"]["agent"] is None and seen["kw"]["resume"] is True
 
 
 def test_install_writes_hooks_and_merges_mcp_config(isolated_env, capsys):

@@ -150,7 +150,7 @@ When you're done, ask the lead to wrap up, or run
 
 | Tool | Description |
 |---|---|
-| `spawn_teammate(role, task, branch?, base?)` | Creates or reuses a worktree on `teammates/<team>/<role>` (branched from `base`, default the caller's branch), opens a pane, and starts `copilot -i <bootstrap prompt>` |
+| `spawn_teammate(role, task, branch?, base?, agent?, model?, resume?)` | Creates or reuses a worktree on `teammates/<team>/<role>` (branched from `base`, default the caller's branch), opens a pane, and starts `copilot -i <bootstrap prompt>`. `agent` / `model` become `--agent` / `--model` (defaults from `roles` / `default_model`). Respawning an exited teammate resumes its previous conversation (`--resume <session>`) with the task as new instructions, unless `resume` is `false`. |
 | `send_message(to_role, message)` | Queues a message; wakes the recipient if it's idle |
 | `broadcast_message(message)` | Sends to every other active member |
 | `check_inbox()` | Returns your unread messages and marks them read |
@@ -182,6 +182,8 @@ Settings live in `~/.copilot/teammates.json`, and every key is optional.
 | `backend` | `"auto"` | `auto` \| `herdr` \| `tmux`. The env var `TEAMMATE_BACKEND` overrides it. |
 | `copilot_args` | `[]` | Extra args for teammate sessions (permissions, `--model`, …) |
 | `lead_copilot_args` | `[]` | Extra args for `copilot-team lead` |
+| `roles` | `{}` | Per-role teammate settings, e.g. `{"reviewer": {"agent": "code-review", "model": "auto", "copilot_args": ["--deny-tool=write"]}}`. `agent` / `model` apply unless `spawn_teammate` passes its own; `copilot_args` are appended after `copilot_args`. |
+| `default_model` | `null` | `--model` for teammates when neither `spawn_teammate` nor `roles` sets one |
 | `teammate_instructions` | `null` | Appended to every teammate's bootstrap prompt (house rules, test command, …) |
 | `lead_instructions` | `null` | Replaces the built-in lead brief (`{team_id}` is substituted) |
 | `worktree_root` | `"{repo_parent}/.worktrees/{repo_name}/{team}/{role}"` | Also supports `{repo_root}` |

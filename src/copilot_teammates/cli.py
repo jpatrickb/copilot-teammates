@@ -78,7 +78,8 @@ def _status_once(store: Store, cfg: Config, a) -> int:
             m = store.get_member(t["team_id"], r["role"])
             print(f"  {r['role']:<14} {r['status']:<9} unread={r['unread']:<3} "
                   f"pane={r.get('pane_id') or '-':<8} {_ago(m.state_at if m else None):>4}  "
-                  f"{r.get('branch') or ''}  {r.get('worktree') or ''}")
+                  f"{r.get('branch') or ''}  {r.get('worktree') or ''}"
+                  + "".join(f"  {k}={r[k]}" for k in ("agent", "model") if r.get(k)))
             if r.get("note"):
                 print(f"  {'':<14} ^ {r['note']}")
         print()

@@ -44,12 +44,21 @@ Hooks never take the fallback. A session that isn't part of a team returns immed
 
 ## Spawning
 
-`spawn_teammate(role, task, branch?, base?)`:
+`spawn_teammate(role, task, branch?, base?, agent?, model?, resume?)`:
 
 1. Creates or reuses a worktree at `worktree_root` on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
 2. Writes `bootstrap.md` (role, team, worktree, task, protocol) and `launch.sh` to `~/.copilot/teams/<team>/members/<role>/`.
-3. Opens a pane, through `herdr pane split … --no-focus` or `tmux split-window -d`, and runs `sh launch.sh`. The script exports the identity variables and runs `exec copilot <copilot_args> -i "$(cat bootstrap.md)"`. The prompt goes through a file because Herdr refuses to send commands longer than the terminal's line-input limit (small on macOS).
+3. Opens a pane, through `herdr pane split … --no-focus` or `tmux split-window -d`, and runs `sh launch.sh`. The script exports the identity variables and runs `exec copilot <copilot_args> <roles[role].copilot_args> [--agent A] [--model M] -i "$(cat bootstrap.md)"`. Agent and model come from the spawn arguments, then `roles[role]`, then (model only) `default_model`, and are stored on the member row. The prompt goes through a file because Herdr refuses to send commands longer than the terminal's line-input limit (small on macOS).
 4. Places the pane: the first teammate splits right of the lead, and later ones stack below the newest teammate.
+
+**Resuming.** The `sessionStart` hook records each member's Copilot `session_id`. If a respawned
+role has one, its pane is no longer owned, and its worktree is unchanged, `launch.sh` runs
+`copilot … --resume <session_id> -i "$(cat resume.md)"`, where `resume.md` says the teammate was
+restarted and gives the new task. `resume: false` (or no recorded session) starts fresh with
+`bootstrap.md` and clears the stored `session_id`, so the new session's hook records its own.
+
+**Schema migrations.** `store.MEMBER_COLUMNS` lists columns added to `members` after the original
+schema. `Store()` adds any that are missing with `ALTER TABLE`, so existing `state.db` files keep working.
 
 **Pane ownership.** Multiplexers reuse pane ids. A recorded pane counts as the teammate's only if
 it still exists and its working directory is inside the teammate's worktree. Otherwise it's never

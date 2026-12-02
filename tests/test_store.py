@@ -1,4 +1,8 @@
-from copilot_teammates.store import Store
+import sqlite3
+
+import pytest
+
+from copilot_teammates.store import MEMBER_COLUMNS, Store
 
 
 def make():
@@ -65,3 +69,44 @@ def test_find_member_by_pane_and_deactivate():
     s.deactivate_member("t", "dev")
     assert s.find_member_by_pane("%1") is None
     assert [m.role for m in s.list_members("t")] == ["lead"]
+
+
+OLD_MEMBERS = """
+CREATE TABLE members (
+    team_id TEXT NOT NULL, role TEXT NOT NULL, pane_id TEXT, backend TEXT, worktree TEXT,
+    branch TEXT, task TEXT, state TEXT NOT NULL DEFAULT 'starting', state_at REAL,
+    session_id TEXT, wake_pending_at REAL, active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL, PRIMARY KEY (team_id, role)
+);
+INSERT INTO members(team_id, role, pane_id, session_id, created_at)
+    VALUES ('t', 'dev', '%1', 'sess-1', 0);
+"""
+
+
+def test_migration_adds_missing_member_columns(tmp_path):
+    root = tmp_path / "old"
+    root.mkdir()
+    conn = sqlite3.connect(root / "state.db")
+    conn.executescript(OLD_MEMBERS)
+    conn.close()
+
+    s = Store(root)
+    cols = [r["name"] for r in s.conn.execute("PRAGMA table_info(members)")]
+    for name, _ in MEMBER_COLUMNS:
+        assert cols.count(name) == 1
+    assert {"agent", "model"} <= set(cols) and cols.count("session_id") == 1
+    m = s.get_member("t", "dev")
+    assert (m.session_id, m.agent, m.model) == ("sess-1", None, None)
+    s.set_member_fields("t", "dev", agent="a", model="m")
+    assert s.get_member("t", "dev").agent == "a"
+    s.close()
+    Store(root).close()  # idempotent on an already-migrated database
+
+
+def test_set_member_fields_clears_and_rejects_unknown():
+    s = make()
+    s.set_state("t", "dev", "busy", session_id="x")
+    s.set_member_fields("t", "dev", session_id=None)
+    assert s.get_member("t", "dev").session_id is None
+    with pytest.raises(ValueError):
+        s.set_member_fields("t", "dev", state="idle")
