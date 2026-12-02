@@ -35,7 +35,7 @@ Choose one of the options below, then [wire it into Copilot](#wire-it-into-copil
 ### Option A: uv or pipx
 
 ```sh
-git clone https://github.com/OWNER/copilot-teammates.git
+git clone https://github.com/jpatrickb/copilot-teammates.git
 uv tool install ./copilot-teammates        # or: pipx install ./copilot-teammates
 ```
 
@@ -44,7 +44,7 @@ uv tool install ./copilot-teammates        # or: pipx install ./copilot-teammate
 This works on locked-down work machines. All it needs is `git` (or a ZIP download) and Python 3.10+.
 
 ```sh
-git clone https://github.com/OWNER/copilot-teammates.git ~/.local/share/copilot-teammates
+git clone https://github.com/jpatrickb/copilot-teammates.git ~/.local/share/copilot-teammates
 mkdir -p ~/.local/bin
 ln -s ~/.local/share/copilot-teammates/bin/copilot-team ~/.local/bin/copilot-team
 copilot-team --help        # ~/.local/bin must be on your PATH
@@ -97,8 +97,13 @@ To install per repository instead, use `copilot-team install --project <repo>`. 
 }
 ```
 
-Deny rules override allow rules, even `--allow-all-tools`. Without `--allow-all-paths`, a teammate
-writing outside its own worktree still has to ask you. Adjust to taste.
+Deny rules override allow rules, even `--allow-all-tools`.
+
+> **The worktree is not a security boundary.** It keeps teammates out of each other's way. But
+> `--allow-all-tools` lets a teammate run any shell command, and Copilot's path check covers only
+> its file tools, not the shell, so a teammate *can* write outside its worktree without asking.
+> For tighter control, replace `--allow-all-tools` with narrower `--allow-tool` rules
+> (`write`, `shell(git:*)`, `shell(npm:*)`, …) and approve the rest by hand.
 
 **Trust the worktree folder once,** so new teammates don't each stop at Copilot's
 "trust this folder?" prompt. Worktrees go in `<parent of repo>/.worktrees/` by default:

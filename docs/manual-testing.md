@@ -31,7 +31,9 @@ Prompt for the lead:
 > Use a team for this even though it's tiny. Spawn a `writer` teammate to create
 > compliments.txt with 5 compliments, and a `coder` teammate to write compliment.sh that
 > prints a random line from it. Coder should ask writer for the filename and format via
-> send_message rather than guessing. Both report to you when done; then merge their branches.
+> send_message rather than guessing. Before writing anything, writer should ask me (the human)
+> which tone the compliments should have, using ask_user. Both report to you when done; then
+> merge their branches.
 
 ## Checklist
 
@@ -46,7 +48,7 @@ Prompt for the lead:
 | 7 | Lead behavior | The lead waits for reports, doesn't nag, tells you once about `blocked` panes, and keeps finished teammates idle |
 | 8 | Human message | `copilot-team send writer "add one about cats" --team demo` gets delivered |
 | 9 | Debounce | Three quick `copilot-team send` messages to an idle teammate produce one wake prompt, and all three messages arrive |
-| 10 | Blocked (hook-only on tmux) | Ask a teammate to write a file outside its worktree. The approval prompt shows as `blocked` in pane B, and messages queue until you answer it. |
+| 10 | Blocked (hook-only on tmux) | While writer's `ask_user` question is open, pane B shows `writer blocked`. `copilot-team send writer hi --team demo` reports "waiting on an approval dialog", and the message arrives after you answer. |
 | 11 | Teardown | `copilot-team cleanup --team demo --remove-worktrees` closes the panes and removes the worktrees. Branches remain. |
 
 ## Troubleshooting
