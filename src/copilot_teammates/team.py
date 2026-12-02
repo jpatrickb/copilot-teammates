@@ -104,6 +104,10 @@ Protocol:
 Start now."""
 
 
+def render_resume(task: str) -> str:
+    return f"You have been restarted by the lead. New instructions:\n{task}"
+
+
 class Team:
     def __init__(self, store: Store, cfg: Config, me: Identity, backend: str | None = None):
         self.store = store
@@ -163,7 +167,9 @@ class Team:
     # ---- spawn -------------------------------------------------------------------------
 
     def spawn_teammate(self, role: str, task: str, branch: str | None = None,
-                       base: str | None = None, cwd: str | None = None) -> dict:
+                       base: str | None = None, cwd: str | None = None,
+                       agent: str | None = None, model: str | None = None,
+                       resume: bool = True) -> dict:
         cwd = cwd or os.getcwd()
         role = slugify(role)
         if role == LEAD_ROLE:
@@ -182,14 +188,37 @@ class Team:
         )))
         path, created = wt.ensure_worktree(root, path, branch, base)
 
+        role_cfg = self.cfg.role_config(role)
+        agent = agent or role_cfg.get("agent") or None
+        model = model or role_cfg.get("model") or self.cfg.default_model or None
+        extra_args = [str(x) for x in role_cfg.get("copilot_args") or []]
+
+        # Resume the previous conversation only if it ran in this same worktree and its pane
+        # is gone (an owned, active pane has already been refused above).
+        session_id = existing.session_id if existing else None
+        resumed = bool(resume and existing and session_id and existing.worktree == str(path)
+                       and not self.owns_pane(existing))
+
         mdir = self.store.member_dir(self.me.team_id, role)
-        bootstrap = mdir / "bootstrap.md"
-        bootstrap.write_text(render_bootstrap(
-            team_id=self.me.team_id, role=role, lead=self.me.role, task=task,
-            worktree=str(path), branch=branch, base=base, extra=self.cfg.teammate_instructions,
-        ))
+        if resumed:
+            prompt = mdir / "resume.md"
+            prompt.write_text(render_resume(task))
+        else:
+            prompt = mdir / "bootstrap.md"
+            prompt.write_text(render_bootstrap(
+                team_id=self.me.team_id, role=role, lead=self.me.role, task=task,
+                worktree=str(path), branch=branch, base=base,
+                extra=self.cfg.teammate_instructions,
+            ))
+            if session_id:
+                # Fresh start: forget the old conversation before the new pane's sessionStart
+                # hook records the new id.
+                self.store.set_member_fields(self.me.team_id, role, session_id=None)
         launch = mdir / "launch.sh"
-        launch.write_text(self._launch_script(role, path, bootstrap))
+        launch.write_text(self._launch_script(
+            role, path, prompt, agent=agent, model=model, extra_args=extra_args,
+            resume_id=session_id if resumed else None,
+        ))
         launch.chmod(0o755)
 
         adapter = get_adapter(self.backend)
@@ -205,10 +234,18 @@ class Team:
             self.me.team_id, role, pane_id=pane_id, backend=self.backend,
             worktree=str(path), branch=branch, task=task, state="starting",
         )
+        self.store.set_member_fields(self.me.team_id, role, agent=agent, model=model)
         self.store.log_event(self.me.team_id, "spawn", role=role, pane_id=pane_id,
-                             worktree=str(path), branch=branch, by=self.me.role)
-        return {"role": role, "pane_id": pane_id, "backend": self.backend,
-                "worktree": str(path), "worktree_created": created, "branch": branch, "base": base}
+                             worktree=str(path), branch=branch, by=self.me.role,
+                             agent=agent, model=model, resumed=resumed)
+        out = {"role": role, "pane_id": pane_id, "backend": self.backend,
+               "worktree": str(path), "worktree_created": created, "branch": branch,
+               "base": base, "resumed": resumed}
+        if agent:
+            out["agent"] = agent
+        if model:
+            out["model"] = model
+        return out
 
     def _placement(self, adapter) -> tuple[str | None, str]:
         """First teammate goes beside the lead; later ones stack under the newest teammate,
@@ -218,18 +255,27 @@ class Team:
                 return m.pane_id, "down"
         return adapter.current_pane_id(), self.cfg.split_direction
 
-    def _launch_script(self, role: str, path: Path, bootstrap: Path) -> str:
+    def _launch_script(self, role: str, path: Path, prompt: Path, *, agent: str | None = None,
+                       model: str | None = None, extra_args: list[str] | None = None,
+                       resume_id: str | None = None) -> str:
         env = {ENV_TEAM: self.me.team_id, ENV_ROLE: role, ENV_BACKEND: self.backend}
         if os.environ.get(ENV_HOME):
             env[ENV_HOME] = os.environ[ENV_HOME]
         if os.environ.get("COPILOT_HOME"):
             env["COPILOT_HOME"] = os.environ["COPILOT_HOME"]
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
-        cmd = " ".join(shlex.quote(x) for x in [self.cfg.copilot_command, *self.cfg.copilot_args])
+        argv = [self.cfg.copilot_command, *self.cfg.copilot_args, *(extra_args or [])]
+        if agent:
+            argv += ["--agent", agent]
+        if model:
+            argv += ["--model", model]
+        if resume_id:
+            argv += ["--resume", resume_id]
+        cmd = " ".join(shlex.quote(x) for x in argv)
         return (
             "#!/bin/sh\n# Generated by copilot-teammates\n"
             f"{exports}\ncd {shlex.quote(str(path))} || exit 1\n"
-            f'exec {cmd} -i "$(cat {shlex.quote(str(bootstrap))})"\n'
+            f'exec {cmd} -i "$(cat {shlex.quote(str(prompt))})"\n'
         )
 
     # ---- messaging ---------------------------------------------------------------------
@@ -333,7 +379,8 @@ class Team:
                 "note": STATUS_NOTES.get(status),
                 "unread": self.store.unread_count(self.me.team_id, m.role),
                 "pane_id": m.pane_id, "backend": m.backend, "branch": m.branch,
-                "worktree": m.worktree, "task": (m.task or "")[:200] or None,
+                "worktree": m.worktree, "agent": m.agent, "model": m.model,
+                "task": (m.task or "")[:200] or None,
             })
         return {"team_id": self.me.team_id, "you": self.me.role,
                 "teammates": [{k: v for k, v in r.items() if v is not None} for r in rows]}

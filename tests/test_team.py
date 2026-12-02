@@ -188,3 +188,114 @@ def test_reused_pane_id_is_not_treated_as_the_teammate(repo, fake_adapter):
     assert out["pane_closed"] is False and r["pane_id"] in fake_adapter.panes  # not closed
     r2 = t.spawn_teammate("writer", "task", cwd=str(repo))  # respawn allowed, worktree reused
     assert r2["pane_id"] != r["pane_id"] and r2["worktree_created"] is False
+
+
+def _script(fake_adapter, res):
+    launch = Path(fake_adapter.panes[res["pane_id"]]["cmd"].split(" ", 1)[1].strip("'"))
+    return launch, launch.read_text()
+
+
+def test_spawn_agent_and_model_precedence(repo, fake_adapter):
+    s = Store()
+    cfg = Config(copilot_args=["--allow-all"], default_model="auto", roles={
+        "Reviewer": {"agent": "code-review", "model": "gpt-5", "copilot_args": ["--deny-tool=write"]},
+    })
+    t = lead_team(s, cfg)
+
+    r = t.spawn_teammate("reviewer", "review", cwd=str(repo))
+    _, script = _script(fake_adapter, r)
+    assert ("exec copilot --allow-all --deny-tool=write --agent code-review --model gpt-5 -i"
+            in script)
+    assert r["agent"] == "code-review" and r["model"] == "gpt-5" and r["resumed"] is False
+
+    # spawn arguments beat the role config; values are shell-quoted
+    fake_adapter.panes.clear()
+    r = t.spawn_teammate("reviewer", "review", cwd=str(repo), agent="my agent",
+                         model="claude-x", resume=False)
+    _, script = _script(fake_adapter, r)
+    assert "--agent 'my agent' --model claude-x -i" in script
+    m = s.get_member("myrepo", "reviewer")
+    assert (m.agent, m.model) == ("my agent", "claude-x")
+
+    # no role config: default_model only, no --agent
+    r = t.spawn_teammate("dev", "build", cwd=str(repo))
+    _, script = _script(fake_adapter, r)
+    assert "exec copilot --allow-all --model auto -i" in script and "--agent" not in script
+    assert "agent" not in r
+
+    rows = {x["role"]: x for x in t.list_teammates()["teammates"]}
+    assert rows["reviewer"]["agent"] == "my agent" and rows["reviewer"]["model"] == "claude-x"
+    assert "agent" not in rows["dev"] and rows["dev"]["model"] == "auto"
+    assert "agent" not in rows["lead"] and "model" not in rows["lead"]
+
+
+def test_respawn_without_agent_clears_stored_agent(repo, fake_adapter):
+    s = Store()
+    t = lead_team(s, Config(roles={"dev": {"copilot_args": ["--foo"]}}))
+    t.spawn_teammate("dev", "x", cwd=str(repo), agent="special", model="m1")
+    fake_adapter.panes.clear()
+    r = t.spawn_teammate("dev", "x", cwd=str(repo))
+    _, script = _script(fake_adapter, r)
+    assert 'exec copilot --foo -i "$(cat ' in script
+    m = s.get_member("myrepo", "dev")
+    assert (m.agent, m.model) == (None, None)
+
+
+def test_respawn_resumes_previous_session(repo, fake_adapter):
+    s = Store()
+    t = lead_team(s)
+    r1 = t.spawn_teammate("dev", "first task", cwd=str(repo))
+    assert r1["resumed"] is False
+    s.set_state("myrepo", "dev", "busy", session_id="sess-123")   # sessionStart hook
+
+    with pytest.raises(TeamError, match="already running"):     # pane still alive
+        t.spawn_teammate("dev", "again", cwd=str(repo))
+
+    fake_adapter.panes.clear()
+    r2 = t.spawn_teammate("dev", "second task", cwd=str(repo), model="auto")
+    assert r2["resumed"] is True
+    launch, script = _script(fake_adapter, r2)
+    resume_md = launch.parent / "resume.md"
+    assert f'exec copilot --model auto --resume sess-123 -i "$(cat {resume_md})"' in script
+    assert resume_md.read_text() == ("You have been restarted by the lead. New instructions:\n"
+                                     "second task")
+    assert "first task" in (launch.parent / "bootstrap.md").read_text()  # kept for fresh starts
+    assert s.get_member("myrepo", "dev").session_id == "sess-123"
+
+
+def test_respawn_fresh_when_resume_false_clears_session(repo, fake_adapter):
+    s = Store()
+    t = lead_team(s)
+    t.spawn_teammate("dev", "first task", cwd=str(repo))
+    s.set_state("myrepo", "dev", "busy", session_id="sess-123")
+    fake_adapter.panes.clear()
+    r = t.spawn_teammate("dev", "new task", cwd=str(repo), resume=False)
+    assert r["resumed"] is False
+    launch, script = _script(fake_adapter, r)
+    assert "--resume" not in script and "bootstrap.md" in script
+    assert "new task" in (launch.parent / "bootstrap.md").read_text()
+    assert s.get_member("myrepo", "dev").session_id is None
+    # the new session's sessionStart records its id, and that one is resumed next time
+    s.set_state("myrepo", "dev", "busy", session_id="sess-456")
+    fake_adapter.panes.clear()
+    r = t.spawn_teammate("dev", "more", cwd=str(repo))
+    assert r["resumed"] is True and "--resume sess-456" in _script(fake_adapter, r)[1]
+
+
+def test_resume_conditions(repo, fake_adapter):
+    s = Store()
+    t = lead_team(s)
+    t.spawn_teammate("dev", "task", cwd=str(repo))
+    fake_adapter.panes.clear()
+    assert t.spawn_teammate("dev", "task", cwd=str(repo))["resumed"] is False  # no session yet
+
+    s.set_state("myrepo", "dev", "busy", session_id="sess-1")
+    t.shutdown_teammate("dev")
+    assert t.spawn_teammate("dev", "task", cwd=str(repo))["resumed"] is True  # after shutdown
+
+    # a different worktree means a different workspace: start fresh and drop the old session
+    fake_adapter.panes.clear()
+    t.cfg.worktree_root = "{repo_parent}/.other-worktrees/{team}/{role}"
+    r = t.spawn_teammate("dev", "task", branch="dev-2", cwd=str(repo))
+    assert r["resumed"] is False and r["worktree_created"] is True
+    assert s.get_member("myrepo", "dev").session_id is None

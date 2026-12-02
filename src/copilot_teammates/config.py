@@ -48,6 +48,11 @@ class Config:
     # Extra args for teammate sessions (e.g. permission rules) and for `copilot-team lead`.
     copilot_args: list[str] = field(default_factory=list)
     lead_copilot_args: list[str] = field(default_factory=list)
+    # Per-role teammate settings: {"<role>": {"agent": ..., "model": ..., "copilot_args": [...]}}.
+    # spawn_teammate's agent/model arguments win over these; copilot_args are appended.
+    roles: dict[str, dict] = field(default_factory=dict)
+    # --model for teammates when neither spawn_teammate nor roles[role] names one.
+    default_model: str | None = None
     # Replaces the built-in lead brief injected at the lead's sessionStart (None = default).
     lead_instructions: str | None = None
     # Appended to every teammate's bootstrap prompt (house rules, test commands, ...).
@@ -85,4 +90,20 @@ class Config:
         cfg.backend = cfg.backend.lower()
         if cfg.backend not in VALID_BACKENDS:
             raise ValueError(f"backend must be one of {VALID_BACKENDS}, got {cfg.backend!r}")
+        if not isinstance(cfg.roles, dict) or not all(
+            isinstance(v, dict) and isinstance(v.get("copilot_args", []), list)
+            for v in cfg.roles.values()
+        ):
+            raise ValueError(f"{path}: roles must map role names to objects "
+                             '({"agent": ..., "model": ..., "copilot_args": [...]})')
         return cfg
+
+    def role_config(self, role: str) -> dict:
+        """Settings for ``role`` (an already-slugified name); keys are matched slugified."""
+        for name, settings in self.roles.items():
+            try:
+                if slugify(name) == role:
+                    return settings
+            except ValueError:
+                continue
+        return {}

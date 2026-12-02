@@ -35,7 +35,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Start a new teammate: creates (or reuses) an isolated git worktree, opens a "
             "terminal pane next to you and launches a Copilot session there with its role "
-            "and task. Returns the pane id, worktree path and branch."
+            "and task. Respawning an exited teammate resumes its previous conversation by "
+            "default. Returns the pane id, worktree path, branch and whether it resumed."
         ),
         "inputSchema": {
             "type": "object",
@@ -44,6 +45,9 @@ TOOLS: list[dict[str, Any]] = [
                 "task": {"type": "string", "description": "Complete, self-contained instructions for the teammate."},
                 "branch": {"type": "string", "description": "Branch for the teammate's worktree (default teammates/<team>/<role>). Reused if it exists."},
                 "base": {"type": "string", "description": "Ref to branch from when creating the branch (default: your current branch)."},
+                "agent": {"type": "string", "description": "Copilot custom agent for this teammate (copilot --agent). Default: the role's configured agent, if any."},
+                "model": {"type": "string", "description": "Model for this teammate (copilot --model), e.g. 'auto'. Default: the role's configured model, else default_model."},
+                "resume": {"type": "boolean", "default": True, "description": "When respawning a role whose pane has exited, resume its previous Copilot conversation with the task as new instructions. false starts a fresh session."},
             },
             "required": ["role", "task"],
         },
@@ -132,7 +136,9 @@ class Server:
                 team.ensure_self(self.cwd)
             handlers: dict[str, Callable[[], Any]] = {
                 "spawn_teammate": lambda: team.spawn_teammate(
-                    args["role"], args["task"], args.get("branch"), args.get("base"), cwd=self.cwd),
+                    args["role"], args["task"], args.get("branch"), args.get("base"), cwd=self.cwd,
+                    agent=args.get("agent") or None, model=args.get("model") or None,
+                    resume=args.get("resume", True) is not False),
                 "send_message": lambda: team.send_message(args["to_role"], args["message"]),
                 "broadcast_message": lambda: team.broadcast(args["message"]),
                 "check_inbox": team.check_inbox,

@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_unread ON messages(team_id, to_role) WHERE delivered_at IS NULL;
 """
 
+# Columns added to ``members`` after the original schema. Store.__init__ adds whichever are
+# missing (fresh and pre-existing databases alike), so new columns go here, not in SCHEMA.
+# Each needs a matching field (default None) on ``Member``.
+MEMBER_COLUMNS: list[tuple[str, str]] = [
+    ("agent", "TEXT"),   # Copilot custom agent (--agent)
+    ("model", "TEXT"),   # Copilot model (--model)
+]
+
 
 @dataclass
 class Member:
@@ -80,10 +88,12 @@ class Member:
     wake_pending_at: float | None
     active: bool
     created_at: float
+    agent: str | None = None
+    model: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Member":
-        d = dict(row)
+        d = {k: v for k, v in dict(row).items() if k in cls.__dataclass_fields__}
         d["active"] = bool(d["active"])
         return cls(**d)
 
@@ -128,6 +138,20 @@ class Store:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=15000")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add any ``MEMBER_COLUMNS`` missing from an existing database. The common case (nothing
+        missing) is a read only, so hooks don't take the write lock on every start."""
+        def missing(c: sqlite3.Connection) -> list[tuple[str, str]]:
+            have = {r["name"] for r in c.execute("PRAGMA table_info(members)")}
+            return [(n, d) for n, d in MEMBER_COLUMNS if n not in have]
+
+        if not missing(self.conn):
+            return
+        with self.tx() as c:  # re-check under the lock: another process may have migrated
+            for name, decl in missing(c):
+                c.execute(f"ALTER TABLE members ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -208,6 +232,19 @@ class Store:
         m = self.get_member(team_id, role)
         assert m is not None
         return m
+
+    def set_member_fields(self, team_id: str, role: str, **fields) -> None:
+        """Set columns verbatim (``None`` clears them, unlike ``upsert_member``)."""
+        allowed = {"session_id"} | {name for name, _ in MEMBER_COLUMNS}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"cannot set member fields {sorted(unknown)}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{k}=?" for k in fields)
+        with self.tx() as c:
+            c.execute(f"UPDATE members SET {assignments} WHERE team_id=? AND role=?",
+                      (*fields.values(), team_id, role))
 
     def get_member(self, team_id: str, role: str) -> Member | None:
         row = self.conn.execute(
