@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "copilot-teammates"
-version = "0.1.0"
+version = "0.2.0"
 description = "Teammate Mode for GitHub Copilot CLI: spawn teammate sessions in git worktrees inside tmux/Herdr panes with queued, non-interrupting messaging."
 readme = "README.md"
 license = "MIT"
