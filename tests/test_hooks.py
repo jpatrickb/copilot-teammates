@@ -18,7 +18,7 @@ def setup(monkeypatch):
     return s
 
 
-def test_lifecycle_and_delivery(monkeypatch):
+def test_lifecycle_and_delivery(monkeypatch, fake_adapter):
     s = setup(monkeypatch)
     cfg = Config(mirror_herdr_state=False)
 
@@ -44,6 +44,7 @@ def test_lifecycle_and_delivery(monkeypatch):
     assert s.get_member("t", "dev").state == "busy"
     handle("notification", {"notification_type": "permission_prompt"}, s, cfg)
     assert s.get_member("t", "dev").state == "blocked"
+    monkeypatch.setattr("copilot_teammates.hooks.BLOCKED_GRACE_SEC", 0.0)  # human answered
     handle("postToolUse", {"toolName": "edit"}, s, cfg)
     assert s.get_member("t", "dev").state == "busy"
     handle("sessionEnd", {"reason": "user_exit"}, s, cfg)
@@ -101,3 +102,16 @@ def test_teammate_env_without_registration_stays_silent(monkeypatch):
     monkeypatch.setenv("TEAMMATE_TEAM_ID", "crew")
     monkeypatch.setenv("TEAMMATE_ROLE", "dev")
     assert handle("sessionStart", {"source": "new", "cwd": "/"}, Store(), Config()) is None
+
+
+def test_parallel_post_tool_use_does_not_clear_fresh_blocked(monkeypatch, fake_adapter):
+    import copilot_teammates.hooks as hooks_mod
+
+    s = setup(monkeypatch)
+    cfg = Config(mirror_herdr_state=False)
+    handle("notification", {"notificationType": "permission_prompt"}, s, cfg)
+    handle("postToolUse", {"toolName": "teammates-list_teammates"}, s, cfg)  # sibling call
+    assert s.get_member("t", "dev").state == "blocked"
+    monkeypatch.setattr(hooks_mod, "BLOCKED_GRACE_SEC", 0.0)  # the human answered later
+    handle("postToolUse", {"toolName": "bash"}, s, cfg)
+    assert s.get_member("t", "dev").state == "busy"

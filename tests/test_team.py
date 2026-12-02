@@ -257,8 +257,9 @@ def test_respawn_resumes_previous_session(repo, fake_adapter):
     launch, script = _script(fake_adapter, r2)
     resume_md = launch.parent / "resume.md"
     assert f'exec copilot --model auto --resume sess-123 -i "$(cat {resume_md})"' in script
-    assert resume_md.read_text() == ("You have been restarted by the lead. New instructions:\n"
-                                     "second task")
+    text = resume_md.read_text()
+    assert text.startswith("You have been restarted by the lead. New instructions:\nsecond task")
+    assert "report_done" in text and "at least one new commit" in text
     assert "first task" in (launch.parent / "bootstrap.md").read_text()  # kept for fresh starts
     assert s.get_member("myrepo", "dev").session_id == "sess-123"
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from .adapters import AdapterError, detect_backend
 from .config import ENV_ROLE, ENV_TEAM, LEAD_ROLE, Config, copilot_home, slugify
 from .hooks import EVENTS
-from .store import Store
+from .store import KIND_LABELS, Store
 from .team import Identity, Team, TeamError, resolve_identity
 
 HOOK_FILE_NAME = "copilot-teammates.json"
@@ -89,7 +89,7 @@ def _status_once(store: Store, cfg: Config, a) -> int:
 def _print_msg(m) -> None:
     ts = time.strftime("%H:%M:%S", time.localtime(m.created_at))
     status = f"read via {m.delivered_via}" if m.delivered_at else "UNREAD"
-    tag = "*" if m.kind == "broadcast" else ""
+    tag = "*" if m.kind == "broadcast" else (f" ({KIND_LABELS[m.kind]})" if m.kind in KIND_LABELS else "")
     print(f"#{m.id} {ts} {m.from_role} -> {m.to_role}{tag} [{status}]")
     for line in m.body.splitlines() or [""]:
         print(f"    {line}")

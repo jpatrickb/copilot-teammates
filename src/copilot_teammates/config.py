@@ -72,6 +72,11 @@ class Config:
     # Max bytes of messages inlined by postToolUse (Copilot caps additionalContext at 10 KB).
     inline_budget_bytes: int = 8000
     remove_worktrees_on_cleanup: bool = False
+    # Completion check run by report_done when spawn_teammate set no per-teammate done_check.
+    # "commits" = clean worktree plus at least one commit beyond the base; anything else is a
+    # shell command run with `sh -c` in the teammate's worktree (exit 0 = pass).
+    done_check: str = "commits"
+    done_check_timeout_sec: float = 600.0
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":

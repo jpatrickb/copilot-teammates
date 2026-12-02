@@ -68,9 +68,20 @@ CREATE INDEX IF NOT EXISTS messages_unread ON messages(team_id, to_role) WHERE d
 # missing (fresh and pre-existing databases alike), so new columns go here, not in SCHEMA.
 # Each needs a matching field (default None) on ``Member``.
 MEMBER_COLUMNS: list[tuple[str, str]] = [
-    ("agent", "TEXT"),   # Copilot custom agent (--agent)
-    ("model", "TEXT"),   # Copilot model (--model)
+    ("agent", "TEXT"),            # Copilot custom agent (--agent)
+    ("model", "TEXT"),            # Copilot model (--model)
+    ("done_check", "TEXT"),       # completion check for report_done (None = config default)
+    ("base", "TEXT"),             # ref the teammate's branch was created from
+    ("reported_at", "REAL"),      # last verified report_done
+    ("turn_started_at", "REAL"),  # start of the current turn (idle-notice suppression)
 ]
+
+# How check_inbox, hooks and the CLI label message kinds ("direct" has no label).
+KIND_LABELS = {
+    "broadcast": "broadcast",
+    "report": "verified report",
+    "idle_notice": "idle notice",
+}
 
 
 @dataclass
@@ -90,12 +101,17 @@ class Member:
     created_at: float
     agent: str | None = None
     model: str | None = None
+    done_check: str | None = None
+    base: str | None = None
+    reported_at: float | None = None
+    turn_started_at: float | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Member":
         d = {k: v for k, v in dict(row).items() if k in cls.__dataclass_fields__}
         d["active"] = bool(d["active"])
-        return cls(**d)
+        known = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 @dataclass
@@ -116,7 +132,8 @@ class Message:
 
     def render(self) -> str:
         ts = time.strftime("%H:%M:%S", time.localtime(self.created_at))
-        tag = " (broadcast)" if self.kind == "broadcast" else ""
+        label = KIND_LABELS.get(self.kind)
+        tag = f" ({label})" if label else ""
         return f"[#{self.id} {ts} from {self.from_role}{tag}]\n{self.body}"
 
 
@@ -397,6 +414,14 @@ class Store:
             c.execute(
                 "UPDATE members SET wake_pending_at=NULL WHERE team_id=? AND role=?", (team_id, role)
             )
+
+    def has_sent_since(self, team_id: str, from_role: str, to_role: str, since: float) -> bool:
+        """Did ``from_role`` send ``to_role`` any message (any kind) at or after ``since``?"""
+        return self.conn.execute(
+            "SELECT 1 FROM messages WHERE team_id=? AND from_role=? AND to_role=?"
+            " AND created_at>=? LIMIT 1",
+            (team_id, from_role, to_role, since),
+        ).fetchone() is not None
 
     def recent_messages(self, team_id: str, limit: int = 50) -> list[Message]:
         rows = self.conn.execute(

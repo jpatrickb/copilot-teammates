@@ -6,7 +6,9 @@ State machine (per teammate, stored in SQLite):
     userPromptSubmitted  -> busy
     postToolUse          -> busy; inline queued messages as additionalContext
     notification         -> blocked on permission/elicitation dialogs, idle on agent_idle
-    agentStop            -> atomically: deliver queued messages via decision=block, else idle
+    agentStop            -> atomically: deliver queued messages via decision=block, else idle;
+                            a teammate going idle without messaging the lead this turn
+                            triggers an "idle_notice" to the lead
     sessionEnd           -> exited
 
 Hooks must never break the agent: every failure is logged and swallowed (exit 0, no output).
@@ -20,10 +22,14 @@ import sys
 import time
 import traceback
 
+from .completion import last_assistant_message
 from .config import Config, state_home
-from .store import Message, Store
+from .store import Member, Message, Store
 from .config import LEAD_ROLE
-from .team import LEAD_BRIEF, Team, resolve_identity
+from .team import LEAD_BRIEF, Identity, Team, resolve_identity
+
+# How long a fresh "blocked" state survives postToolUse events from parallel tool calls.
+BLOCKED_GRACE_SEC = 2.0
 
 EVENTS = ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop",
           "notification", "sessionEnd")
@@ -49,6 +55,36 @@ def _mirror(cfg: Config, state: str, message: str | None = None) -> None:
             pass
 
 
+def _log_error(what: str) -> None:
+    try:
+        with open(state_home() / "hooks.log", "a") as f:
+            f.write(f"{time.strftime('%F %T')} {what}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+def _idle_notice(store: Store, cfg: Config, me: Identity, member: Member, payload: dict) -> bool:
+    """A teammate is going idle. If it sent the lead nothing this turn (no verified report, no
+    question), tell the lead, quoting its last transcript message. Returns True if sent."""
+    team, role = me.team_id, me.role
+    lead = store.get_member(team, LEAD_ROLE)
+    if lead is None or not lead.active:
+        return False
+    since = member.turn_started_at or member.created_at
+    if store.has_sent_since(team, role, LEAD_ROLE, since):
+        return False
+    last = last_assistant_message(payload.get("transcriptPath") or payload.get("transcript_path"))
+    store.send_message(team, role, LEAD_ROLE,
+                       f"{role} went idle without reporting to you. Its last message was:\n{last}",
+                       kind="idle_notice")
+    store.log_event(team, "idle_notice", role=role)
+    try:
+        Team(store, cfg, me).maybe_wake(LEAD_ROLE)
+    except Exception:
+        _log_error("agentStop wake lead")
+    return True
+
+
 def handle(event: str, payload: dict, store: Store, cfg: Config) -> dict | None:
     me = resolve_identity(store, payload.get("cwd") or os.getcwd(), derive=False)
     if me is None:
@@ -68,6 +104,8 @@ def handle(event: str, payload: dict, store: Store, cfg: Config) -> dict | None:
     if event == "sessionStart":
         busy = bool(payload.get("initialPrompt") or payload.get("initial_prompt"))
         store.set_state(team, role, "busy" if busy else "idle", session_id=session_id)
+        # A launch with an initial prompt may not fire userPromptSubmitted; start the turn here.
+        store.set_member_fields(team, role, turn_started_at=time.time())
         if member.backend:
             from .adapters import get_adapter
             try:
@@ -83,16 +121,23 @@ def handle(event: str, payload: dict, store: Store, cfg: Config) -> dict | None:
         return {"additionalContext": (
             f'You are "{role}" on Copilot team "{team}". Use the teammates MCP tools '
             "(send_message, broadcast_message, check_inbox, list_teammates) to coordinate. "
-            "Queued teammate messages are delivered at tool and turn boundaries."
+            "Queued teammate messages are delivered at tool and turn boundaries. "
+            "When your task is finished, call report_done(summary); it must pass a completion "
+            "check before the lead hears that you are done."
         )}
 
     if event == "userPromptSubmitted":
         store.set_state(team, role, "busy", session_id=session_id)
+        store.set_member_fields(team, role, turn_started_at=time.time())
         _mirror(cfg, "busy")
         return None
 
     if event == "postToolUse":
-        if member.state != "busy":
+        # Tool calls run in parallel: a sibling call that finishes right after a permission
+        # prompt opens must not clear "blocked". A human answering the prompt takes longer.
+        recently_blocked = member.state == "blocked" and member.state_at is not None \
+            and time.time() - member.state_at < BLOCKED_GRACE_SEC
+        if member.state != "busy" and not recently_blocked:
             store.set_state(team, role, "busy")
             _mirror(cfg, "busy")
         msgs, remaining = store.take_unread(team, role, via="postToolUse",
@@ -111,6 +156,11 @@ def handle(event: str, payload: dict, store: Store, cfg: Config) -> dict | None:
         if not msgs:
             store.log_event(team, "idle", role=role)
             _mirror(cfg, "idle")
+            if role != LEAD_ROLE:
+                try:
+                    _idle_notice(store, cfg, me, member, payload)
+                except Exception:
+                    _log_error("agentStop idle notice")
             return None
         store.log_event(team, "deliver", role=role, via="agentStop", ids=[m.id for m in msgs])
         return {"decision": "block", "reason": _format(
@@ -150,11 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         if out:
             sys.stdout.write(json.dumps(out))
     except Exception:
-        try:
-            with open(state_home() / "hooks.log", "a") as f:
-                f.write(f"{time.strftime('%F %T')} {event}\n{traceback.format_exc()}\n")
-        except Exception:
-            pass
+        _log_error(event)
     return 0
 
 

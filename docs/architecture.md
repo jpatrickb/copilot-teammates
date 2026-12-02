@@ -27,6 +27,7 @@ event. They coordinate only through the shared SQLite database. There's no daemo
 | `store.py` | SQLite schema and every transaction that matters for queue semantics |
 | `adapters/` | `Adapter` interface (`spawn_pane`, `send_prompt`, `get_state`, `pane_exists`, `pane_cwd`, `close_pane`), with `herdr.py` and `tmux.py` implementations and backend detection |
 | `worktree.py` | Git worktree create, reuse and remove |
+| `completion.py` | `report_done` completion checks (built-in `commits`, custom shell command) and transcript reading for idle notices |
 | `team.py` | Orchestration: identity, spawn, messaging, wake-ups, listing, teardown, plus the lead brief and the teammate bootstrap prompt |
 | `hooks.py` | Copilot hook entry point (state machine and inbox delivery) |
 | `mcp_server.py` | Dependency-free stdio MCP server (JSON-RPC 2.0, newline-delimited) and the watcher |
@@ -44,7 +45,7 @@ Hooks never take the fallback. A session that isn't part of a team returns immed
 
 ## Spawning
 
-`spawn_teammate(role, task, branch?, base?, agent?, model?, resume?)`:
+`spawn_teammate(role, task, branch?, base?, agent?, model?, resume?, done_check?)` (the member row records `base` and `done_check` for `report_done`):
 
 1. Creates or reuses a worktree at `worktree_root` on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
 2. Writes `bootstrap.md` (role, team, worktree, task, protocol) and `launch.sh` to `~/.copilot/teams/<team>/members/<role>/`.
@@ -69,14 +70,32 @@ typed into or closed, and the teammate shows as `exited`, ready to be respawned.
 | Hook | Effect |
 |---|---|
 | `sessionStart` | `busy` if launched with an initial prompt, else `idle`. Refreshes the pane id. Injects the lead brief (lead) or a short reminder (teammates) as `additionalContext`. An env-identified lead is registered here. |
-| `userPromptSubmitted` | `busy`, and clears any pending wake |
+| `userPromptSubmitted` | `busy`, clears any pending wake, and records `turn_started_at` (also set at `sessionStart`) |
 | `postToolUse` | `busy`. Queued messages are taken and returned as `additionalContext`, up to `inline_budget_bytes`. The remainder is noted. |
 | `notification` | `permission_prompt` / `elicitation_dialog` → `blocked`; `agent_idle` → `idle` (only if the inbox is empty) |
-| `agentStop` | **One transaction:** take unread messages and return `{"decision":"block","reason":…}`, or set `idle` |
+| `agentStop` | **One transaction:** take unread messages and return `{"decision":"block","reason":…}`, or set `idle`. On the idle path, a teammate (never the lead) that has sent the lead no message since `turn_started_at` triggers an `idle_notice` to the lead (see below). |
 | `sessionEnd` | `exited` |
 
 Under Herdr, `herdr pane get` (`agent_status`: working, idle, done, blocked) takes precedence for
 status and wake decisions. The hooks also mirror their state with `herdr pane report-agent`.
+
+## Accountable completion
+
+Teammates finish through `report_done(summary)` (`team.py`, checks in `completion.py`):
+
+1. The check is the member's `done_check` (set per task by `spawn_teammate`), else the config `done_check` (default `"commits"`).
+2. `"commits"` passes when `git status --porcelain` is empty and `git rev-list --count <base>..HEAD` ≥ 1, where `base` is the ref recorded at spawn. With no resolvable base it only requires a clean tree. Any other value is run as `sh -c <cmd>` in the worktree with stdin closed, combined output captured (last ~3000 chars) and the process group killed after `done_check_timeout_sec`. A custom command replaces the commits check.
+3. Failure: an MCP error result with check name, exit code and output tail. Nothing is sent to the lead.
+4. Success: a `report` message to the lead (summary, branch, short HEAD, "Completion check passed: …"), `reported_at` set, then `maybe_wake("lead")`.
+
+Each attempt is logged to `events.jsonl` as `report_done` with `passed`.
+
+**Idle notice.** When `agentStop` takes the idle path for a teammate and the store has no message
+from it to the lead since `turn_started_at`, the hook sends the lead an `idle_notice` with the
+last non-empty `assistant.message` from the transcript at `transcriptPath` (truncated to ~1500
+chars, or "(no transcript available)"), then tries to wake the lead. Any error is logged to
+`hooks.log` and swallowed. `check_inbox` and hook output label these kinds as
+"(verified report)" and "(idle notice)".
 
 ## Delivery guarantees
 

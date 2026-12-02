@@ -25,6 +25,8 @@ INSTRUCTIONS = (
     "send_message / broadcast_message. Messages are queued and never interrupt a teammate "
     "mid-turn: they are delivered at tool/turn boundaries, or idle teammates are woken. "
     "Use check_inbox to read your own queued messages and list_teammates for status. "
+    "Teammates finish by calling report_done, which runs a completion check and only then "
+    "sends the lead a verified report. "
     "Leads: don't poll or nag teammates; reports arrive automatically. A 'blocked' teammate is "
     "waiting on a prompt only the human can answer - never answer it or send keys to its pane."
 )
@@ -48,8 +50,29 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string", "description": "Copilot custom agent for this teammate (copilot --agent). Default: the role's configured agent, if any."},
                 "model": {"type": "string", "description": "Model for this teammate (copilot --model), e.g. 'auto'. Default: the role's configured model, else default_model."},
                 "resume": {"type": "boolean", "default": True, "description": "When respawning a role whose pane has exited, resume its previous Copilot conversation with the task as new instructions. false starts a fresh session."},
+                "done_check": {"type": "string", "description": (
+                    "Shell command that must exit 0 (run with sh -c in the teammate's worktree) "
+                    "before the teammate's report_done is accepted, e.g. 'pytest -q tests/test_x.py'. "
+                    "Replaces the default check (clean worktree + at least one new commit).")},
             },
             "required": ["role", "task"],
+        },
+    },
+    {
+        "name": "report_done",
+        "description": (
+            "Teammates only: declare your task finished. Runs your completion check in your "
+            "worktree (the lead's done_check, or by default: everything committed and at least "
+            "one new commit). If it passes, your summary goes to the lead as a verified report "
+            "and you should end your turn. If it fails, you get the check output: fix the "
+            "problem and call report_done again."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What you changed, how you verified it, and any open questions."},
+            },
+            "required": ["summary"],
         },
     },
     {
@@ -138,7 +161,9 @@ class Server:
                 "spawn_teammate": lambda: team.spawn_teammate(
                     args["role"], args["task"], args.get("branch"), args.get("base"), cwd=self.cwd,
                     agent=args.get("agent") or None, model=args.get("model") or None,
-                    resume=args.get("resume", True) is not False),
+                    resume=args.get("resume", True) is not False,
+                    done_check=args.get("done_check") or None),
+                "report_done": lambda: team.report_done(args["summary"]),
                 "send_message": lambda: team.send_message(args["to_role"], args["message"]),
                 "broadcast_message": lambda: team.broadcast(args["message"]),
                 "check_inbox": team.check_inbox,

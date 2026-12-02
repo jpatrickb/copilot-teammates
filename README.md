@@ -91,7 +91,7 @@ To install per repository instead, use `copilot-team install --project <repo>`. 
 
 ```json
 {
-  "copilot_args": ["--allow-all", "--deny-tool=shell(git push)", "--deny-tool=shell(sudo)"],
+  "copilot_args": ["--allow-all-tools", "--deny-tool=shell(git push)", "--deny-tool=shell(sudo)"],
   "lead_copilot_args": ["--allow-all-tools", "--deny-tool=shell(git push)",
                         "--deny-tool=shell(git reset)", "--deny-tool=shell(git clean)",
                         "--deny-tool=shell(sudo)"]
@@ -105,11 +105,13 @@ To install per repository instead, use `copilot-team install --project <repo>`. 
 - Answering a prompt with "Yes, and don't ask again" saves the approval for the repository, and teammates' approvals count too because they share the main repo.
 - Prompts that still appear in allow-all mode: organization policy `ask` rules, and commands that need to leave Copilot's `--sandbox`.
 
-> **The worktree is not a security boundary.** It keeps teammates out of each other's way. But
-> `--allow-all-tools` lets a teammate run any shell command, and Copilot's path check covers only
-> its file tools, not the shell, so a teammate *can* write outside its worktree without asking.
-> For tighter control, replace `--allow-all-tools` with narrower `--allow-tool` rules
-> (`write`, `shell(git:*)`, `shell(npm:*)`, …) and approve the rest by hand.
+> **Keep teammates inside their worktree.** Copilot's path check applies to shell commands as
+> well as file tools. With `--allow-all-tools` but without `--allow-all-paths` (or `--allow-all`),
+> a teammate that reaches outside its worktree stops at a "Path permission needed" prompt. That's
+> rare, and it's the prompt worth keeping. Use `--allow-all` only if you accept teammates
+> touching anything your user account can. For tighter control still, replace
+> `--allow-all-tools` with narrower `--allow-tool` rules (`write`, `shell(git:*)`,
+> `shell(npm:*)`, …).
 
 **Trust the worktree folder once,** so new teammates don't each stop at Copilot's
 "trust this folder?" prompt. Worktrees go in `<parent of repo>/.worktrees/` by default:
@@ -150,7 +152,8 @@ When you're done, ask the lead to wrap up, or run
 
 | Tool | Description |
 |---|---|
-| `spawn_teammate(role, task, branch?, base?, agent?, model?, resume?)` | Creates or reuses a worktree on `teammates/<team>/<role>` (branched from `base`, default the caller's branch), opens a pane, and starts `copilot -i <bootstrap prompt>`. `agent` / `model` become `--agent` / `--model` (defaults from `roles` / `default_model`). Respawning an exited teammate resumes its previous conversation (`--resume <session>`) with the task as new instructions, unless `resume` is `false`. |
+| `spawn_teammate(role, task, branch?, base?, agent?, model?, resume?, done_check?)` | Creates or reuses a worktree on `teammates/<team>/<role>` (branched from `base`, default the caller's branch), opens a pane, and starts `copilot -i <bootstrap prompt>`. `agent` / `model` become `--agent` / `--model` (defaults from `roles` / `default_model`). Respawning an exited teammate resumes its previous conversation (`--resume <session>`) with the task as new instructions, unless `resume` is `false`. `done_check` sets this task's completion check (see below). |
+| `report_done(summary)` | Teammates only. Runs the completion check in the teammate's worktree; if it passes, sends the lead a verified report, otherwise returns the failure output |
 | `send_message(to_role, message)` | Queues a message; wakes the recipient if it's idle |
 | `broadcast_message(message)` | Sends to every other active member |
 | `check_inbox()` | Returns your unread messages and marks them read |
@@ -194,6 +197,8 @@ Settings live in `~/.copilot/teammates.json`, and every key is optional.
 | `wake_cooldown_sec` | `45` | Minimum time between two wake prompts to the same teammate |
 | `inline_budget_bytes` | `8000` | Maximum message bytes added to one hook response |
 | `remove_worktrees_on_cleanup` | `false` | |
+| `done_check` | `"commits"` | Default completion check for `report_done`: `"commits"` (built in) or a shell command |
+| `done_check_timeout_sec` | `600` | Time limit for a custom completion check |
 | `copilot_command` | `"copilot"` | |
 
 Backend auto-detection order: `TEAMMATE_BACKEND` / config → `HERDR_ENV=1` or `HERDR_PANE_ID` →
@@ -214,6 +219,23 @@ gets the message through its own hooks. `postToolUse` adds it to the model's con
 `agentStop` returns `decision: block` so the agent takes one more turn to handle it. An idle
 recipient gets one wake prompt. Message delivery and the turn-end check run in serialized SQLite
 transactions, so a message can't slip through the gap between them.
+
+### Accountable completion
+
+A teammate declares its task finished only through `report_done(summary)`, which first runs a
+completion check in the teammate's worktree:
+
+- **`done_check` from `spawn_teammate`**, if the lead set one for this task: a shell command run with `sh -c` in the worktree (exit 0 = done), for example `pytest -q tests/test_orders.py` or `bash compliment.sh | grep -q .`. It replaces the built-in check rather than adding to it.
+- Otherwise the **config `done_check`**, by default `"commits"`: the worktree must be clean (`git status --porcelain` empty) and the branch must have at least one commit beyond the base it was created from.
+
+If the check fails, the teammate gets the exit code and the last ~3000 characters of output and
+is told to fix the problem and try again. The lead hears nothing. If it passes, the lead gets a
+**verified report** (summary, branch, commit, check output) and is woken if idle.
+
+If a teammate ends a turn without sending the lead anything (no report, no question), the
+`agentStop` hook sends the lead an **idle notice** quoting the teammate's last message from its
+Copilot transcript, so a stalled teammate never goes unnoticed. Every `report_done` attempt is
+logged to `events.jsonl`.
 
 - [docs/architecture.md](docs/architecture.md): full design, state machine, delivery guarantees
 - [docs/manual-testing.md](docs/manual-testing.md): a 3-minute end-to-end test
