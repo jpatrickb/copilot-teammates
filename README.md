@@ -87,17 +87,23 @@ To install per repository instead, use `copilot-team install --project <repo>`. 
 ### Recommended one-time setup
 
 **Permissions.** Without these, every teammate asks you about every tool. In
-`~/.copilot/teammates.json`:
+`~/.copilot/teammates.json`, a "few prompts" setup looks like this:
 
 ```json
 {
-  "copilot_args": ["--allow-all-tools", "--deny-tool=shell(git push)", "--deny-tool=shell(sudo)"],
-  "lead_copilot_args": ["--allow-tool=teammates", "--allow-tool=write",
-                        "--allow-tool=shell(git:*)", "--deny-tool=shell(git push)"]
+  "copilot_args": ["--allow-all", "--deny-tool=shell(git push)", "--deny-tool=shell(sudo)"],
+  "lead_copilot_args": ["--allow-all-tools", "--deny-tool=shell(git push)",
+                        "--deny-tool=shell(git reset)", "--deny-tool=shell(git clean)",
+                        "--deny-tool=shell(sudo)"]
 }
 ```
 
-Deny rules override allow rules, even `--allow-all-tools`.
+- `--allow-all-tools` skips the approval prompt for shell commands, file edits and MCP tools.
+- `--allow-all` is that plus `--allow-all-paths` (files outside the working directory) and `--allow-all-urls`.
+- `--deny-tool` rules always win, even over `--allow-all`.
+- For a cautious setup, list what's allowed instead: `--allow-tool=teammates`, `--allow-tool=write`, `--allow-tool=shell(git:*)`, `--allow-tool=shell(npm:*)`, …
+- Answering a prompt with "Yes, and don't ask again" saves the approval for the repository, and teammates' approvals count too because they share the main repo.
+- Prompts that still appear in allow-all mode: organization policy `ask` rules, and commands that need to leave Copilot's `--sandbox`.
 
 > **The worktree is not a security boundary.** It keeps teammates out of each other's way. But
 > `--allow-all-tools` lets a teammate run any shell command, and Copilot's path check covers only
