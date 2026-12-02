@@ -1,0 +1,86 @@
+"""Git worktree lifecycle for teammates."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def git(*args: str, cwd: str | Path) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)}: {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc.stdout.strip()
+
+
+def repo_root(cwd: str | Path) -> Path:
+    """Main repository root (not the current worktree), so teammates spawned from a
+    teammate still land next to the primary checkout."""
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd))
+    if common.name == ".git":
+        return common.parent
+    return Path(git("rev-parse", "--show-toplevel", cwd=cwd))
+
+
+def current_branch(cwd: str | Path) -> str:
+    name = git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+    return git("rev-parse", "HEAD", cwd=cwd) if name == "HEAD" else name
+
+
+def branch_exists(root: Path, branch: str) -> bool:
+    proc = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root
+    )
+    return proc.returncode == 0
+
+
+def list_worktrees(root: Path) -> dict[Path, str | None]:
+    """Map of worktree path -> checked-out branch (None if detached)."""
+    out = git("worktree", "list", "--porcelain", cwd=root)
+    result: dict[Path, str | None] = {}
+    path: Path | None = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree "):]).resolve()
+            result[path] = None
+        elif line.startswith("branch ") and path is not None:
+            result[path] = line[len("branch "):].removeprefix("refs/heads/")
+    return result
+
+
+def ensure_worktree(root: Path, path: Path, branch: str, base: str | None) -> tuple[Path, bool]:
+    """Create (or reuse) a worktree at ``path`` on ``branch``.
+
+    The branch is created from ``base`` (default: the main checkout's HEAD) when it
+    doesn't exist. Returns (path, created).
+    """
+    path = path.resolve()
+    existing = list_worktrees(root)
+    if path in existing:
+        if existing[path] != branch:
+            raise GitError(
+                f"worktree {path} exists on branch {existing[path]!r}, expected {branch!r}"
+            )
+        return path, False
+    for wt, br in existing.items():
+        if br == branch:
+            raise GitError(f"branch {branch!r} is already checked out at {wt}")
+    if path.exists() and any(path.iterdir()):
+        raise GitError(f"{path} exists and is not an empty directory")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if branch_exists(root, branch):
+        git("worktree", "add", str(path), branch, cwd=root)
+    else:
+        git("worktree", "add", "-b", branch, str(path), base or "HEAD", cwd=root)
+    return path, True
+
+
+def remove_worktree(root: Path, path: Path, force: bool = False) -> None:
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    git(*args, str(path), cwd=root)

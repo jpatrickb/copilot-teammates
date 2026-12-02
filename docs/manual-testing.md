@@ -1,0 +1,57 @@
+# Manual end-to-end test
+
+The project is deliberately tiny: a random-compliment script. `writer` creates
+`compliments.txt` and `coder` writes `compliment.sh`. `coder` has to ask `writer` for the file
+format, which forces the two teammates to message each other. A full run takes about 3 minutes.
+
+## Setup
+
+```sh
+copilot-team install
+mkdir -p ~/code/.worktrees && (cd ~/code/.worktrees && copilot)   # trust + remember, /exit
+mkdir ~/code/compliment && cd ~/code/compliment
+git init -b main && echo "# compliment" > README.md && git add . && git commit -m init
+```
+
+Use the permissions from the README's *Recommended one-time setup*.
+
+## Run (Herdr or tmux)
+
+| Pane | Command |
+|---|---|
+| A | `copilot-team lead --team demo` |
+| B | `copilot-team status --team demo -w` |
+| C | `copilot-team log --team demo -f` |
+
+For tmux, start `tmux` in an ordinary terminal (not inside Herdr), or export
+`TEAMMATE_BACKEND=tmux` first.
+
+Prompt for the lead:
+
+> Use a team for this even though it's tiny. Spawn a `writer` teammate to create
+> compliments.txt with 5 compliments, and a `coder` teammate to write compliment.sh that
+> prints a random line from it. Coder should ask writer for the filename and format via
+> send_message rather than guessing. Both report to you when done; then merge their branches.
+
+## Checklist
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | Spawn | Two panes (right of the lead, then stacked); `git worktree list` shows both on `teammates/demo/*` |
+| 2 | Bootstrap | Teammates start working with no input from you and no trust prompt |
+| 3 | Approvals | None for teammates, given the recommended `copilot_args` |
+| 4 | States | Pane B shows `starting → busy → idle` |
+| 5 | Queued delivery | Pane C shows `UNREAD`, then `read via postToolUse`, `agentStop` or `check_inbox`. No teammate is interrupted mid-turn. |
+| 6 | Wake | A message to an idle teammate produces exactly one typed prompt (`wake` in `events.jsonl`) |
+| 7 | Lead behavior | The lead waits for reports, doesn't nag, tells you once about `blocked` panes, and keeps finished teammates idle |
+| 8 | Human message | `copilot-team send writer "add one about cats" --team demo` gets delivered |
+| 9 | Debounce | Three quick `copilot-team send` messages to an idle teammate produce one wake prompt, and all three messages arrive |
+| 10 | Blocked (hook-only on tmux) | Ask a teammate to write a file outside its worktree. The approval prompt shows as `blocked` in pane B, and messages queue until you answer it. |
+| 11 | Teardown | `copilot-team cleanup --team demo --remove-worktrees` closes the panes and removes the worktrees. Branches remain. |
+
+## Troubleshooting
+
+- `~/.copilot/teams/hooks.log`: hook exceptions
+- `~/.copilot/teams/<team>/events.jsonl`: spawn, message, deliver, wake, idle and shutdown events
+- States never change: check `~/.copilot/hooks/copilot-teammates.json`, restart Copilot, and look for `disabledHooks` in `~/.copilot/settings.json`
+- Reset: `copilot-team cleanup --team demo --remove-worktrees --force`

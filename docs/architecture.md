@@ -1,0 +1,84 @@
+# Architecture
+
+```
+            ┌──────────── one host ────────────────────────────────────────────┐
+            │                                                                  │
+ lead pane  │  copilot ──stdio── copilot-team-mcp ──┐      ┌── watcher thread  │
+            │     │ hooks                           │      │  (lead's server)  │
+            │     └── copilot-team-hook ──────────┐ │      │                   │
+            │                                     ▼ ▼      ▼                   │
+            │                     ~/.copilot/teams/state.db (SQLite, WAL)      │
+            │                                     ▲ ▲                          │
+ teammate   │     ┌── copilot-team-hook ──────────┘ │                          │
+ panes      │  copilot ──stdio── copilot-team-mcp ──┘                          │
+            │     ▲                                                            │
+            │     └── adapter.send_prompt (wake-up only) ◀── herdr | tmux      │
+            └──────────────────────────────────────────────────────────────────┘
+```
+
+Every Copilot session runs its own MCP server process, and its own hook process for each hook
+event. They coordinate only through the shared SQLite database. There's no daemon.
+
+## Modules (`src/copilot_teammates/`)
+
+| Module | Responsibility |
+|---|---|
+| `config.py` | `~/.copilot/teammates.json` plus env overrides, paths, identifiers |
+| `store.py` | SQLite schema and every transaction that matters for queue semantics |
+| `adapters/` | `Adapter` interface (`spawn_pane`, `send_prompt`, `get_state`, `pane_exists`, `pane_cwd`, `close_pane`), with `herdr.py` and `tmux.py` implementations and backend detection |
+| `worktree.py` | Git worktree create, reuse and remove |
+| `team.py` | Orchestration: identity, spawn, messaging, wake-ups, listing, teardown, plus the lead brief and the teammate bootstrap prompt |
+| `hooks.py` | Copilot hook entry point (state machine and inbox delivery) |
+| `mcp_server.py` | Dependency-free stdio MCP server (JSON-RPC 2.0, newline-delimited) and the watcher |
+| `cli.py` | `copilot-team` |
+
+## Identity
+
+Each process needs to know which team member it belongs to. It works this out in order:
+
+1. **`TEAMMATE_TEAM_ID` / `TEAMMATE_ROLE`.** The teammate's generated `launch.sh` exports these, and so does `copilot-team lead`. Copilot passes them on to its MCP server and hook processes.
+2. **Pane registry.** `HERDR_PANE_ID` / `TMUX_PANE` is looked up among active members. This covers a lead started with plain `copilot`.
+3. **Fallback (MCP server only).** The team is named after the repository, with role `lead`.
+
+Hooks never take the fallback. A session that isn't part of a team returns immediately.
+
+## Spawning
+
+`spawn_teammate(role, task, branch?, base?)`:
+
+1. Creates or reuses a worktree at `worktree_root` on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
+2. Writes `bootstrap.md` (role, team, worktree, task, protocol) and `launch.sh` to `~/.copilot/teams/<team>/members/<role>/`.
+3. Opens a pane, through `herdr pane split … --no-focus` or `tmux split-window -d`, and runs `sh launch.sh`. The script exports the identity variables and runs `exec copilot <copilot_args> -i "$(cat bootstrap.md)"`. The prompt goes through a file because Herdr refuses to send commands longer than the terminal's line-input limit (small on macOS).
+4. Places the pane: the first teammate splits right of the lead, and later ones stack below the newest teammate.
+
+**Pane ownership.** Multiplexers reuse pane ids. A recorded pane counts as the teammate's only if
+it still exists and its working directory is inside the teammate's worktree. Otherwise it's never
+typed into or closed, and the teammate shows as `exited`, ready to be respawned.
+
+## State machine (hooks)
+
+| Hook | Effect |
+|---|---|
+| `sessionStart` | `busy` if launched with an initial prompt, else `idle`. Refreshes the pane id. Injects the lead brief (lead) or a short reminder (teammates) as `additionalContext`. An env-identified lead is registered here. |
+| `userPromptSubmitted` | `busy`, and clears any pending wake |
+| `postToolUse` | `busy`. Queued messages are taken and returned as `additionalContext`, up to `inline_budget_bytes`. The remainder is noted. |
+| `notification` | `permission_prompt` / `elicitation_dialog` → `blocked`; `agent_idle` → `idle` (only if the inbox is empty) |
+| `agentStop` | **One transaction:** take unread messages and return `{"decision":"block","reason":…}`, or set `idle` |
+| `sessionEnd` | `exited` |
+
+Under Herdr, `herdr pane get` (`agent_status`: working, idle, done, blocked) takes precedence for
+status and wake decisions. The hooks also mirror their state with `herdr pane report-agent`.
+
+## Delivery guarantees
+
+- **Never typed into a busy terminal.** Keystrokes are only sent as a wake prompt, and only when the recipient is `idle`.
+- **No stranded messages.** `send_message` (insert, then read state) and `agentStop` (take, or set idle) both run under `BEGIN IMMEDIATE`. If the hook runs first, the sender sees `idle` and wakes the recipient. If the send runs first, the hook sees the message.
+- **One wake per idle period.** `claim_wake` sets `wake_pending_at` in the same transaction that checks state and unread count. It's cleared by `userPromptSubmitted`, after `wake_cooldown_sec`, or when the prompt fails (for example `agent_blocked`), so the watcher can retry.
+- **Approval dialogs are respected.** A `blocked` teammate is never prompted. Herdr's `agent prompt` also refuses blocked agents on its own.
+- **At least once.** A message is marked read when it's handed to a hook response or `check_inbox`. If Copilot drops that response (it caps forced continuations at 8 in a row), the message counts as delivered but may go unseen.
+
+## Why no MCP SDK
+
+Hooks run on every tool call. A cold Python start plus SQLite takes about 50 ms, while importing
+an SDK would cost more and add an install step. The MCP surface needed here (initialize,
+tools/list, tools/call, ping) fits in about 100 lines.

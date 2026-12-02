@@ -1,0 +1,226 @@
+# copilot-teammates
+
+**Teammate Mode for GitHub Copilot CLI.** A lead Copilot session spawns teammate Copilot
+sessions, each in its own **git worktree** and **terminal pane** ([Herdr](https://herdr.dev) or
+tmux). They coordinate through a message queue that **never interrupts anyone mid-turn**.
+
+```
+┌ lead (copilot) ────────────┬ backend (copilot) ───────────┐
+│ > Add an /orders endpoint  │ worktree .worktrees/app/…    │
+│   with tests. Use a team.  │ branch   teammates/…/backend │
+│                            ├ tests (copilot) ─────────────┤
+│ spawn_teammate backend …   │ send_message backend         │
+│ spawn_teammate tests …     │   "response shape for        │
+│ ◀ backend: done, abc123    │    GET /orders?"             │
+└────────────────────────────┴──────────────────────────────┘
+```
+
+- **Isolated work.** Each teammate gets its own worktree and branch, so teammates never edit the same checkout. The lead reviews and merges.
+- **Messages without interruption.** Messages are queued in SQLite and delivered at Copilot hook boundaries (after a tool call, or before the agent ends its turn). If the recipient is idle, it's woken with a single prompt. If it's sitting at an approval dialog, messages wait.
+- **A real lead.** The lead acts as your first mate. It splits work into tasks, keeps teammates busy, owns architecture and merging, and reports to you. It doesn't poll, nag, or answer other panes' permission prompts. Finished teammates stay idle until you say otherwise.
+- **No dependencies.** Python 3.10+ standard library only. Runs from a plain `git clone` if you can't use pip.
+
+## Requirements
+
+- [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli) (`copilot`), signed in
+- `git`
+- **Python 3.10+.** The macOS built-in `/usr/bin/python3` is 3.9, which is too old. Use Homebrew (`brew install python@3.12`), python.org, or your distribution's package.
+- [Herdr](https://herdr.dev) **or** tmux
+- macOS or Linux
+
+## Install
+
+Choose one of the options below, then [wire it into Copilot](#wire-it-into-copilot).
+
+### Option A: uv or pipx
+
+```sh
+git clone https://github.com/OWNER/copilot-teammates.git
+uv tool install ./copilot-teammates        # or: pipx install ./copilot-teammates
+```
+
+### Option B: no uv, no pip, no network
+
+This works on locked-down work machines. All it needs is `git` (or a ZIP download) and Python 3.10+.
+
+```sh
+git clone https://github.com/OWNER/copilot-teammates.git ~/.local/share/copilot-teammates
+mkdir -p ~/.local/bin
+ln -s ~/.local/share/copilot-teammates/bin/copilot-team ~/.local/bin/copilot-team
+copilot-team --help        # ~/.local/bin must be on your PATH
+```
+
+No git access? Download the repository ZIP and unpack it to `~/.local/share/copilot-teammates`.
+
+`bin/copilot-team` runs the package straight from `src/`. It picks the newest
+`python3.1x` on your PATH that is 3.10 or later; override it with
+`COPILOT_TEAM_PYTHON=/path/to/python3`. `copilot-team install` sees that it's running from source
+and adds `PYTHONPATH` to the hook and MCP commands it writes. To update, run `git pull`. If you
+move the folder or change Python, run `copilot-team install` again.
+
+### Option C: pip in a virtualenv
+
+```sh
+python3.12 -m venv ~/.local/share/copilot-teammates-venv
+~/.local/share/copilot-teammates-venv/bin/pip install ./copilot-teammates
+ln -s ~/.local/share/copilot-teammates-venv/bin/copilot-team ~/.local/bin/
+```
+
+Building the package downloads `hatchling` from PyPI. If PyPI is blocked, use option B.
+
+### Wire it into Copilot
+
+```sh
+copilot-team install --dry-run   # preview
+copilot-team install
+```
+
+This writes two things, backing up any file it changes to `*.bak`:
+
+- `~/.copilot/hooks/copilot-teammates.json`: Copilot CLI hooks. They exit immediately in sessions that aren't part of a team.
+- a `teammates` entry in `~/.copilot/mcp-config.json`: the MCP server.
+
+To install per repository instead, use `copilot-team install --project <repo>`. This writes
+`.github/hooks/` and `.mcp.json`, which Copilot only loads in trusted folders.
+`copilot-team uninstall` removes everything. Restart any running Copilot sessions afterwards.
+
+### Recommended one-time setup
+
+**Permissions.** Without these, every teammate asks you about every tool. In
+`~/.copilot/teammates.json`:
+
+```json
+{
+  "copilot_args": ["--allow-all-tools", "--deny-tool=shell(git push)", "--deny-tool=shell(sudo)"],
+  "lead_copilot_args": ["--allow-tool=teammates", "--allow-tool=write",
+                        "--allow-tool=shell(git:*)", "--deny-tool=shell(git push)"]
+}
+```
+
+Deny rules override allow rules, even `--allow-all-tools`. Without `--allow-all-paths`, a teammate
+writing outside its own worktree still has to ask you. Adjust to taste.
+
+**Trust the worktree folder once,** so new teammates don't each stop at Copilot's
+"trust this folder?" prompt. Worktrees go in `<parent of repo>/.worktrees/` by default:
+
+```sh
+mkdir -p ~/code/.worktrees && cd ~/code/.worktrees && copilot
+# choose "Yes, and remember this folder", then /exit
+```
+
+## Use
+
+Start the lead from your repository, inside a Herdr pane or a tmux session:
+
+```sh
+cd ~/code/myproject
+copilot-team lead --team orders          # extra copilot args go after --
+```
+
+Then talk to it as you would a tech lead:
+
+> Add a GET /orders endpoint with pagination and tests. Use a team: a `backend` teammate for
+> the endpoint and a `tests` teammate for coverage. Agree on the response shape up front.
+
+Plain `copilot` works as well. The team is named after the repository, but the lead only gets
+its brief after its first teammate tool call. `copilot-team lead` gives it the brief from the start.
+
+Optional observer panes. Both can be opened before the team exists:
+
+```sh
+copilot-team status --team orders -w     # live status, refreshes every 2s
+copilot-team log --team orders -f        # message stream
+```
+
+When you're done, ask the lead to wrap up, or run
+`copilot-team cleanup --team orders [--remove-worktrees]`. Branches are never deleted.
+
+### MCP tools (available in every session)
+
+| Tool | Description |
+|---|---|
+| `spawn_teammate(role, task, branch?, base?)` | Creates or reuses a worktree on `teammates/<team>/<role>` (branched from `base`, default the caller's branch), opens a pane, and starts `copilot -i <bootstrap prompt>` |
+| `send_message(to_role, message)` | Queues a message; wakes the recipient if it's idle |
+| `broadcast_message(message)` | Sends to every other active member |
+| `check_inbox()` | Returns your unread messages and marks them read |
+| `list_teammates()` | Role, status (`starting` / `busy` / `idle` / `blocked` / `exited`, with a hint), unread count, pane, branch, worktree |
+| `shutdown_teammate(role, remove_worktree?, force?)` | Closes the pane. Leads only do this when you ask. |
+| `cleanup_team(remove_worktrees?, force?)` | Lead only, when you ask |
+
+### CLI
+
+```
+copilot-team lead [--team T] [-- copilot args]   start the lead session for a team
+copilot-team status [--team T] [-w [SEC]] [--json]
+copilot-team log [--team T] [-f] [-n 30]
+copilot-team send <role> <text…> [--team T]      message a teammate as "human"
+copilot-team inbox <role> [--team T]             peek at unread messages (doesn't mark read)
+copilot-team watch                               standalone idle-wake watcher (all teams)
+copilot-team shutdown <role> [--remove-worktree] [--force]
+copilot-team cleanup [--team T] [--remove-worktrees] [--force]
+copilot-team backend                             print the detected backend
+copilot-team install | uninstall [--project DIR] [--dry-run]
+```
+
+## Configuration
+
+Settings live in `~/.copilot/teammates.json`, and every key is optional.
+
+| Key | Default | |
+|---|---|---|
+| `backend` | `"auto"` | `auto` \| `herdr` \| `tmux`. The env var `TEAMMATE_BACKEND` overrides it. |
+| `copilot_args` | `[]` | Extra args for teammate sessions (permissions, `--model`, …) |
+| `lead_copilot_args` | `[]` | Extra args for `copilot-team lead` |
+| `teammate_instructions` | `null` | Appended to every teammate's bootstrap prompt (house rules, test command, …) |
+| `lead_instructions` | `null` | Replaces the built-in lead brief (`{team_id}` is substituted) |
+| `worktree_root` | `"{repo_parent}/.worktrees/{repo_name}/{team}/{role}"` | Also supports `{repo_root}` |
+| `branch_template` | `"teammates/{team}/{role}"` | |
+| `split_direction` | `"right"` | Direction of the first split. Later teammates stack below. |
+| `mirror_herdr_state` | `true` | Mirror hook state to `herdr pane report-agent` |
+| `watcher` / `watcher_interval_sec` | `true` / `3` | Idle-wake watcher thread in the lead's MCP server |
+| `wake_cooldown_sec` | `45` | Minimum time between two wake prompts to the same teammate |
+| `inline_budget_bytes` | `8000` | Maximum message bytes added to one hook response |
+| `remove_worktrees_on_cleanup` | `false` | |
+| `copilot_command` | `"copilot"` | |
+
+Backend auto-detection order: `TEAMMATE_BACKEND` / config → `HERDR_ENV=1` or `HERDR_PANE_ID` →
+`TMUX` → whichever binary is installed (`herdr`, then `tmux`). If you run tmux inside a Herdr pane,
+set `TEAMMATE_BACKEND=tmux`.
+
+State lives in `~/.copilot/teams/` (relocate it with `TEAMMATE_HOME`):
+
+- `state.db`: SQLite in WAL mode
+- `<team>/events.jsonl`: per-team event log
+- launch and bootstrap files for each teammate
+- `hooks.log`: hook errors. Hooks never fail a Copilot turn, so check here when something seems off.
+
+## How it works
+
+`send_message` always writes to the recipient's inbox, never to its terminal. A busy recipient
+gets the message through its own hooks. `postToolUse` adds it to the model's context, and
+`agentStop` returns `decision: block` so the agent takes one more turn to handle it. An idle
+recipient gets one wake prompt. Message delivery and the turn-end check run in serialized SQLite
+transactions, so a message can't slip through the gap between them.
+
+- [docs/architecture.md](docs/architecture.md): full design, state machine, delivery guarantees
+- [docs/manual-testing.md](docs/manual-testing.md): a 3-minute end-to-end test
+
+## Caveats
+
+- Copilot caps forced continuations from `agentStop` at 8 in a row. Anything beyond that is delivered by the next wake prompt.
+- If you also run `herdr integration install copilot`, Herdr and these hooks both report state for each pane. Set `"mirror_herdr_state": false` to leave reporting to Herdr.
+- Teammates only see each other's work after the lead merges it. The lead's brief and the teammate bootstrap both tell the agents to agree on interfaces up front.
+- Windows isn't supported, because the panes, the launcher scripts and the hooks all assume a Unix shell.
+
+## Development
+
+```sh
+uv run --group dev pytest -q
+# without uv: python3.12 -m pip install pytest && PYTHONPATH=src python3.12 -m pytest -q
+```
+
+The tests use a fake multiplexer and temporary git repos, so they need neither tmux, Herdr nor Copilot.
+
+## License
+
+[MIT](LICENSE)

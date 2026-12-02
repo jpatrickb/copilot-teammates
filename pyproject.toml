@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "copilot-teammates"
+version = "0.1.0"
+description = "Teammate Mode for GitHub Copilot CLI: spawn teammate sessions in git worktrees inside tmux/Herdr panes with queued, non-interrupting messaging."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+copilot-team = "copilot_teammates.cli:main"
+copilot-team-mcp = "copilot_teammates.mcp_server:main"
+copilot-team-hook = "copilot_teammates.hooks:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/copilot_teammates"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
