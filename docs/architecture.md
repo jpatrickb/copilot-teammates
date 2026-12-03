@@ -48,7 +48,7 @@ Hooks never take steps 3 or 4. A session that isn't part of a team returns immed
 
 `spawn_teammate(role, task, branch?, base?, agent?, model?, resume?, done_check?)` (the member row records `base` and `done_check` for `report_done`):
 
-1. Creates or reuses a worktree at `worktree_root` on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
+1. Creates or reuses a worktree at `<repo root>/.worktrees/<team>/<role>` (fixed; `worktree.py` refuses any path outside `.worktrees/`, and adds `/.worktrees/` to `.git/info/exclude`) on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
 2. Writes `bootstrap.md` (role, team, worktree, task, protocol) and `launch.sh` to `~/.copilot/teams/<team>/members/<role>/`.
 3. Opens a pane, through `herdr pane split … --no-focus` or `tmux split-window -d`, and runs `sh launch.sh`. The script exports the identity variables and runs `exec copilot <copilot_args> <roles[role].copilot_args> [--agent A] [--model M] -i "$(cat bootstrap.md)"`. Agent and model come from the spawn arguments, then `roles[role]`, then (model only) `default_model`, and are stored on the member row. The prompt goes through a file because Herdr refuses to send commands longer than the terminal's line-input limit (small on macOS).
 4. Places the pane: the first teammate splits right of the lead, and later ones stack below the newest teammate.

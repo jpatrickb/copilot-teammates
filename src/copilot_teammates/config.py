@@ -45,8 +45,7 @@ class Config:
     # How agents reach the team tools: "mcp" (the teammates MCP server) or "cli" (shell
     # commands of `copilot-team`, for setups where policy blocks custom MCP servers).
     interface: str = "mcp"
-    # Template for teammate worktrees. Placeholders: {repo_root} {repo_parent} {repo_name} {team} {role}
-    worktree_root: str = "{repo_parent}/.worktrees/{repo_name}/{team}/{role}"
+    # Teammate worktrees are always <repo root>/.worktrees/<team>/<role> (not configurable).
     # Branch created for each teammate when spawn_teammate gets no branch.
     branch_template: str = "teammates/{team}/{role}"
     copilot_command: str = "copilot"

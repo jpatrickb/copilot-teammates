@@ -11,6 +11,10 @@
 - A `copilot-team` command run inside a teammate's worktree identifies that teammate even when the team environment variables are missing.
 
 ### Changed
+- **Teammate worktrees always live in `<repo root>/.worktrees/<team>/<role>`.** The `worktree_root` setting is gone (an old value is ignored), and the code refuses to create a worktree anywhere else. `.worktrees/` is added to the repository's `.git/info/exclude`, so it stays out of `git status` and commits.
+  - A teammate whose worktree is in the old location (`<parent of repo>/.worktrees/…`) has it moved, with any uncommitted work, the next time it's spawned on the same branch.
+  - Respawning a teammate on a different branch starts a fresh conversation instead of resuming the old one.
+- The lead brief no longer uses "first mate" / "captain" wording.
 - `wake_prompt` defaults to `null`, which picks the built-in prompt for the current interface. A custom prompt still uses `{count}` and `{role}`.
 
 ## 0.2.0 (2026-12-02)

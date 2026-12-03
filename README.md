@@ -6,7 +6,7 @@ tmux). They coordinate through a message queue that **never interrupts anyone mi
 
 ```
 ┌ lead (copilot) ────────────┬ backend (copilot) ───────────┐
-│ > Add an /orders endpoint  │ worktree .worktrees/app/…    │
+│ > Add an /orders endpoint  │ worktree .worktrees/orders/… │
 │   with tests. Use a team.  │ branch   teammates/…/backend │
 │                            ├ tests (copilot) ─────────────┤
 │ spawn_teammate backend …   │ send_message backend         │
@@ -17,7 +17,7 @@ tmux). They coordinate through a message queue that **never interrupts anyone mi
 
 - **Isolated work.** Each teammate gets its own worktree and branch, so teammates never edit the same checkout. The lead reviews and merges.
 - **Messages without interruption.** Messages are queued in SQLite and delivered at Copilot hook boundaries (after a tool call, or before the agent ends its turn). If the recipient is idle, it's woken with a single prompt. If it's sitting at an approval dialog, messages wait.
-- **A real lead.** The lead acts as your first mate. It splits work into tasks, keeps teammates busy, owns architecture and merging, and reports to you. It doesn't poll, nag, or answer other panes' permission prompts. Finished teammates stay idle until you say otherwise.
+- **A real lead.** The lead works for you. It splits work into tasks, keeps teammates busy, owns architecture and merging, and reports to you. It doesn't poll, nag, or answer other panes' permission prompts. Finished teammates stay idle until you say otherwise.
 - **No dependencies.** Python 3.10+ standard library only. Runs from a plain `git clone` if you can't use pip.
 
 ## Requirements
@@ -159,13 +159,14 @@ worktree the command runs in.
 > `--allow-all-tools` with narrower `--allow-tool` rules (`write`, `shell(git:*)`,
 > `shell(npm:*)`, …).
 
-**Trust the worktree folder once,** so new teammates don't each stop at Copilot's
-"trust this folder?" prompt. Worktrees go in `<parent of repo>/.worktrees/` by default:
+**Trust the repository folder once,** so new teammates don't each stop at Copilot's
+"trust this folder?" prompt. Teammate worktrees always live inside the repository, at
+`<repo root>/.worktrees/<team>/<role>`. Start `copilot` in the repository and choose "Yes, and
+remember this folder". If teammates still get the prompt, run `copilot` once in
+`<repo root>/.worktrees` and trust that too.
 
-```sh
-mkdir -p ~/code/.worktrees && cd ~/code/.worktrees && copilot
-# choose "Yes, and remember this folder", then /exit
-```
+`.worktrees/` is added to the repository's local exclude file (`.git/info/exclude`), so it never
+shows in `git status` and isn't committed. Nothing tracked changes.
 
 ## Use
 
@@ -239,7 +240,6 @@ Settings live in `~/.copilot/teammates.json`, and every key is optional.
 | `default_model` | `null` | `--model` for teammates when neither `spawn_teammate` nor `roles` sets one |
 | `teammate_instructions` | `null` | Appended to every teammate's bootstrap prompt (house rules, test command, …) |
 | `lead_instructions` | `null` | Replaces the built-in lead brief (`{team_id}` is substituted) |
-| `worktree_root` | `"{repo_parent}/.worktrees/{repo_name}/{team}/{role}"` | Also supports `{repo_root}` |
 | `branch_template` | `"teammates/{team}/{role}"` | |
 | `split_direction` | `"right"` | Direction of the first split. Later teammates stack below. |
 | `mirror_herdr_state` | `true` | Mirror hook state to `herdr pane report-agent` |

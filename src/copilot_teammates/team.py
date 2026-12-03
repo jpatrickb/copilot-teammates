@@ -85,7 +85,7 @@ def find_member_by_worktree(store: Store, cwd: str) -> Member | None:
     return None
 
 
-LEAD_BRIEF = """You are the lead ("first mate") of Copilot team "{team_id}". The human is the captain.
+LEAD_BRIEF = """You are the lead of Copilot team "{team_id}". You work for the human, who sets the goals and has the final say.
 
 Your job:
 - Turn the human's goals into well-scoped, self-contained tasks and hand them to teammates with spawn_teammate. When a task has an objective finish line, pass it as done_check (a shell command run in the teammate's worktree, exit 0 = done, e.g. "pytest -q tests/test_orders.py"); otherwise the default check requires committed work. Keep every teammate supplied with work: when one reports done, review its branch, merge or send follow-ups, and give it the next task if there is one.
@@ -243,10 +243,9 @@ class Team:
         root = wt.repo_root(cwd)
         branch = branch or self.cfg.branch_template.format(team=self.me.team_id, role=role)
         base = base or wt.current_branch(cwd)
-        path = Path(os.path.expanduser(self.cfg.worktree_root.format(
-            repo_root=root, repo_parent=root.parent, repo_name=root.name,
-            team=self.me.team_id, role=role,
-        )))
+        path = wt.teammate_worktree_path(root, self.me.team_id, role)
+        wt.exclude_worktrees_dir(root)
+        moved = self._migrate_worktree(root, existing, branch, path)
         path, created = wt.ensure_worktree(root, path, branch, base)
 
         role_cfg = self.cfg.role_config(role)
@@ -254,10 +253,11 @@ class Team:
         model = model or role_cfg.get("model") or self.cfg.default_model or None
         extra_args = [str(x) for x in role_cfg.get("copilot_args") or []]
 
-        # Resume the previous conversation only if it ran in this same worktree and its pane
-        # is gone (an owned, active pane has already been refused above).
+        # Resume the previous conversation only if it ran in this same worktree on the same
+        # branch and its pane is gone (an owned, active pane has already been refused above).
         session_id = existing.session_id if existing else None
-        resumed = bool(resume and existing and session_id and existing.worktree == str(path)
+        resumed = bool(resume and existing and session_id and existing.branch == branch
+                       and (moved or existing.worktree == str(path))
                        and not self.owns_pane(existing))
 
         mdir = self.store.member_dir(self.me.team_id, role)
@@ -312,6 +312,19 @@ class Team:
         if model:
             out["model"] = model
         return out
+
+    @staticmethod
+    def _migrate_worktree(root: Path, existing: Member | None, branch: str, path: Path) -> bool:
+        """Move a teammate's worktree from an older layout into .worktrees/ (same branch)."""
+        if not existing or not existing.worktree or existing.branch != branch:
+            return False
+        old = Path(existing.worktree).resolve()
+        if old == path.resolve() or not old.is_dir() or path.exists():
+            return False
+        if wt.list_worktrees(root).get(old) != branch:
+            return False
+        wt.move_worktree(root, old, path)
+        return True
 
     def _placement(self, adapter) -> tuple[str | None, str]:
         """First teammate goes beside the lead; later ones stack under the newest teammate,

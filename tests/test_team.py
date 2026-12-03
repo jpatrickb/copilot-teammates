@@ -37,7 +37,12 @@ def test_spawn_creates_worktree_and_launcher(repo, fake_adapter, tmp_path):
     assert res["role"] == "backend-api"
     assert res["branch"] == "teammates/myrepo/backend-api"
     wt = Path(res["worktree"])
-    assert wt == (repo.parent / ".worktrees" / "myrepo" / "myrepo" / "backend-api").resolve()
+    assert wt == (repo / ".worktrees" / "myrepo" / "backend-api").resolve()
+    # the main checkout ignores .worktrees/ through its local exclude file, not a tracked file
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True,
+                            text=True, check=True).stdout
+    assert status == ""
+    assert "/.worktrees/" in (repo / ".git" / "info" / "exclude").read_text().splitlines()
     assert (wt / "README.md").exists()
     branch = subprocess.run(["git", "branch", "--show-current"], cwd=wt, capture_output=True,
                             text=True).stdout.strip()
@@ -294,9 +299,36 @@ def test_resume_conditions(repo, fake_adapter):
     t.shutdown_teammate("dev")
     assert t.spawn_teammate("dev", "task", cwd=str(repo))["resumed"] is True  # after shutdown
 
-    # a different worktree means a different workspace: start fresh and drop the old session
+    # a different branch means a different workspace: start fresh and drop the old session
     fake_adapter.panes.clear()
-    t.cfg.worktree_root = "{repo_parent}/.other-worktrees/{team}/{role}"
+    t.shutdown_teammate("dev", remove_worktree=True)
     r = t.spawn_teammate("dev", "task", branch="dev-2", cwd=str(repo))
     assert r["resumed"] is False and r["worktree_created"] is True
     assert s.get_member("myrepo", "dev").session_id is None
+
+
+def test_worktree_from_old_layout_is_moved_into_repo(repo, fake_adapter, tmp_path):
+    s = Store()
+    t = lead_team(s)
+    old = tmp_path / ".worktrees" / "myrepo" / "myrepo" / "dev"  # pre-0.3 default location
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "teammates/myrepo/dev", str(old)],
+                   cwd=repo, check=True)
+    (old / "wip.txt").write_text("uncommitted\n")
+    s.ensure_team("myrepo", str(repo), "fake")
+    s.upsert_member("myrepo", "dev", worktree=str(old), branch="teammates/myrepo/dev",
+                    session_id="sess-1", state="exited")
+    r = t.spawn_teammate("dev", "task", cwd=str(repo))
+    new = (repo / ".worktrees" / "myrepo" / "dev").resolve()
+    assert Path(r["worktree"]) == new and r["resumed"] is True and not old.exists()
+    assert (new / "wip.txt").read_text() == "uncommitted\n"
+
+
+def test_worktrees_outside_repo_are_refused(repo, tmp_path):
+    from copilot_teammates import worktree as wt
+    with pytest.raises(wt.GitError, match="must be inside"):
+        wt.ensure_worktree(repo, tmp_path / "elsewhere", "b", None)
+    with pytest.raises(wt.GitError, match="must be inside"):
+        wt.ensure_worktree(repo, repo / ".worktrees" / ".." / "sneaky", "b", None)
+    wt.exclude_worktrees_dir(repo)
+    wt.exclude_worktrees_dir(repo)  # idempotent
+    assert (repo / ".git" / "info" / "exclude").read_text().count("/.worktrees/") == 1
