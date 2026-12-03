@@ -12,7 +12,8 @@ from collections.abc import Mapping
 from . import worktree as wt
 from .adapters import AdapterError, detect_backend, get_adapter
 from .completion import COMMITS_CHECK, run_done_check, short_head
-from .config import ENV_BACKEND, ENV_HOME, ENV_ROLE, ENV_TEAM, LEAD_ROLE, Config, slugify
+from .config import (ENV_BACKEND, ENV_HOME, ENV_INTERFACE, ENV_ROLE, ENV_TEAM, LEAD_ROLE, Config,
+                     slugify)
 from .store import KIND_LABELS, Member, Store
 
 
@@ -57,11 +58,31 @@ def resolve_identity(store: Store, cwd: str, env: Mapping[str, str] | None = Non
             return Identity(m.team_id, m.role, candidate, False)
     if not derive:
         return None
+    m = find_member_by_worktree(store, cwd)
+    if m:
+        return Identity(m.team_id, m.role, pane, False)
     try:
         name = wt.repo_root(cwd).name
     except wt.GitError:
         name = Path(cwd).name
     return Identity(slugify(name), LEAD_ROLE, pane, False)
+
+
+def find_member_by_worktree(store: Store, cwd: str) -> Member | None:
+    """The active teammate whose worktree contains ``cwd`` (a CLI call from a teammate's shell
+    whose environment lost the team variables)."""
+    try:
+        here = Path(cwd).resolve()
+    except OSError:
+        return None
+    for t in store.list_teams():
+        for m in store.list_members(t["team_id"]):
+            if m.role == LEAD_ROLE or not m.worktree:
+                continue
+            home = Path(m.worktree).resolve()
+            if here == home or home in here.parents:
+                return m
+    return None
 
 
 LEAD_BRIEF = """You are the lead ("first mate") of Copilot team "{team_id}". The human is the captain.
@@ -81,6 +102,27 @@ Team etiquette:
 - Each teammate works on its own branch in its own worktree, so one teammate's files are invisible to another until you merge. When tasks depend on each other, define the shared contract (file names, formats, function signatures) in both task descriptions up front, or sequence them."""
 
 
+CLI_GUIDE = """How to use the team tools in this session: they are commands of the `copilot-team` CLI, not MCP tools. Wherever these instructions name a team tool, run the matching command with your shell tool. Each prints JSON on success; a non-zero exit means it failed, and the error says why.
+- spawn_teammate(role, task, ...):  copilot-team spawn ROLE [--done-check CMD] [--branch B] [--base REF] [--agent A] [--model M] [--fresh] - <<'EOF'
+  <complete task text>
+  EOF
+- report_done(summary):  copilot-team report-done - <<'EOF'
+  <summary>
+  EOF
+- send_message(to_role, message):  copilot-team send TO_ROLE - <<'EOF' ... EOF   (one-liners: copilot-team send lead "short question?")
+- broadcast_message(message):  copilot-team broadcast - <<'EOF' ... EOF
+- check_inbox():  copilot-team check-inbox
+- list_teammates():  copilot-team teammates
+- shutdown_teammate(role, ...):  copilot-team shutdown ROLE [--remove-worktree] [--force]
+- cleanup_team(...):  copilot-team cleanup [--remove-worktrees] [--force]
+Pass multi-line text, or text containing quotes, through a quoted heredoc (<<'EOF') with "-" as the text argument, so the shell leaves it untouched."""
+
+
+def lead_brief(cfg: Config, team_id: str) -> str:
+    brief = (cfg.lead_instructions or LEAD_BRIEF).replace("{team_id}", team_id)
+    return f"{brief}\n\n{CLI_GUIDE}" if cfg.cli else brief
+
+
 def describe_done_check(check: str | None) -> str:
     if not check or check.strip() == COMMITS_CHECK:
         return ("your worktree must be clean (everything committed) and your branch must have "
@@ -90,8 +132,10 @@ def describe_done_check(check: str | None) -> str:
 
 def render_bootstrap(*, team_id: str, role: str, lead: str, task: str, worktree: str,
                      branch: str, base: str, extra: str | None = None,
-                     done_check: str | None = None) -> str:
+                     done_check: str | None = None, cli: bool = False) -> str:
     extra_block = f"\nAdditional instructions:\n{extra}\n" if extra else ""
+    tools_heading = "Team tools:" if cli else 'Team tools (MCP server "teammates"):'
+    cli_block = f"\n{CLI_GUIDE}\n" if cli else ""
     return f"""You are the "{role}" teammate on Copilot team "{team_id}". The team lead is "{lead}".
 
 Workspace: you are working in an isolated git worktree at {worktree} on branch `{branch}` (created from `{base}`). Only modify files inside this worktree. Commit your work to `{branch}` as you go.
@@ -99,13 +143,13 @@ Workspace: you are working in an isolated git worktree at {worktree} on branch `
 Your task:
 {task}
 
-Team tools (MCP server "teammates"):
+{tools_heading}
 - report_done(summary): declare your task finished. It runs your completion check ({describe_done_check(done_check)}) and, only if it passes, delivers your summary to "{lead}" as a verified report.
 - send_message(to_role, message): message one teammate. Messages are queued and never interrupt anyone mid-turn.
 - broadcast_message(message): message every teammate.
 - check_inbox(): read and acknowledge your queued messages.
 - list_teammates(): see roles, branches, worktrees and busy/idle/blocked status.
-
+{cli_block}
 Protocol:
 - Teammate messages may also arrive automatically at tool boundaries or when you finish a turn. Treat them as input from your team and act on them.
 - Escalate questions and decisions to "{lead}", not to the human. Ask teammates directly only for facts they own (interfaces, file formats).
@@ -117,10 +161,11 @@ Protocol:
 Start now."""
 
 
-def render_resume(task: str, done_check: str | None = None) -> str:
-    return (f"You have been restarted by the lead. New instructions:\n{task}\n\n"
+def render_resume(task: str, done_check: str | None = None, cli: bool = False) -> str:
+    text = (f"You have been restarted by the lead. New instructions:\n{task}\n\n"
             f"When finished, call report_done(summary); it is accepted only if "
             f"{describe_done_check(done_check)}.")
+    return f"{text}\n\n{CLI_GUIDE}" if cli else text
 
 
 class Team:
@@ -218,14 +263,15 @@ class Team:
         mdir = self.store.member_dir(self.me.team_id, role)
         if resumed:
             prompt = mdir / "resume.md"
-            prompt.write_text(render_resume(task, done_check=done_check or self.cfg.done_check))
+            prompt.write_text(render_resume(task, done_check=done_check or self.cfg.done_check,
+                                            cli=self.cfg.cli))
         else:
             prompt = mdir / "bootstrap.md"
             prompt.write_text(render_bootstrap(
                 team_id=self.me.team_id, role=role, lead=self.me.role, task=task,
                 worktree=str(path), branch=branch, base=base,
                 extra=self.cfg.teammate_instructions,
-                done_check=done_check or self.cfg.done_check,
+                done_check=done_check or self.cfg.done_check, cli=self.cfg.cli,
             ))
             if session_id:
                 # Fresh start: forget the old conversation before the new pane's sessionStart
@@ -281,6 +327,8 @@ class Team:
         env = {ENV_TEAM: self.me.team_id, ENV_ROLE: role, ENV_BACKEND: self.backend}
         if os.environ.get(ENV_HOME):
             env[ENV_HOME] = os.environ[ENV_HOME]
+        if os.environ.get(ENV_INTERFACE):
+            env[ENV_INTERFACE] = os.environ[ENV_INTERFACE]
         if os.environ.get("COPILOT_HOME"):
             env["COPILOT_HOME"] = os.environ["COPILOT_HOME"]
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
@@ -414,7 +462,7 @@ class Team:
                                       state_override=live)
         if not count:
             return "queued"
-        result = adapter.send_prompt(m.pane_id, self.cfg.wake_prompt.format(count=count, role=role))
+        result = adapter.send_prompt(m.pane_id, self.cfg.wake_text(count, role))
         self.store.log_event(self.me.team_id, "wake", role=role, status=result.status,
                              detail=result.detail)
         if not result.ok:

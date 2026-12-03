@@ -26,7 +26,7 @@ from .completion import last_assistant_message
 from .config import Config, state_home
 from .store import Member, Message, Store
 from .config import LEAD_ROLE
-from .team import LEAD_BRIEF, Identity, Team, resolve_identity
+from .team import CLI_GUIDE, Identity, Team, lead_brief, resolve_identity
 
 # How long a fresh "blocked" state survives postToolUse events from parallel tool calls.
 BLOCKED_GRACE_SEC = 2.0
@@ -119,14 +119,16 @@ def handle(event: str, payload: dict, store: Store, cfg: Config) -> dict | None:
         store.log_event(team, "session_start", role=role, source=payload.get("source"))
         _mirror(cfg, "busy" if busy else "idle")
         if role == LEAD_ROLE:
-            return {"additionalContext": (cfg.lead_instructions or LEAD_BRIEF).replace("{team_id}", team)}
-        return {"additionalContext": (
-            f'You are "{role}" on Copilot team "{team}". Use the teammates MCP tools '
+            return {"additionalContext": lead_brief(cfg, team)}
+        where = "team tools" if cfg.cli else "teammates MCP tools"
+        context = (
+            f'You are "{role}" on Copilot team "{team}". Use the {where} '
             "(send_message, broadcast_message, check_inbox, list_teammates) to coordinate. "
             "Queued teammate messages are delivered at tool and turn boundaries. "
             "When your task is finished, call report_done(summary); it must pass a completion "
             "check before the lead hears that you are done."
-        )}
+        )
+        return {"additionalContext": f"{context}\n\n{CLI_GUIDE}" if cfg.cli else context}
 
     if event == "userPromptSubmitted":
         store.set_state(team, role, "busy", session_id=session_id)

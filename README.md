@@ -84,6 +84,52 @@ To install per repository instead, use `copilot-team install --project <repo>`. 
 `.github/hooks/` and `.mcp.json`, which Copilot only loads in trusted folders.
 `copilot-team uninstall` removes everything. Restart any running Copilot sessions afterwards.
 
+### If your organization blocks custom MCP servers: CLI mode
+
+Copilot Business and Enterprise organizations can limit Copilot to approved MCP servers. Then
+`teammates` never shows up in `/mcp`, even though `~/.copilot/mcp-config.json` lists it and the
+server starts fine by hand. CLI mode works without it: agents run the same team tools as
+`copilot-team` commands through their shell tool.
+
+```sh
+copilot-team install --cli
+```
+
+This installs the hooks, sets `"interface": "cli"` in `~/.copilot/teammates.json`, and removes
+the `teammates` MCP entry. The lead brief, teammate bootstrap prompts and wake prompts then tell
+agents to use the commands below. Everything else behaves the same: worktrees, panes, queued
+messages, completion checks, idle notices. `copilot-team lead` also runs the idle-wake watcher,
+which in MCP mode lives in the MCP server.
+
+- `copilot-team` must be on the `PATH` that Copilot's shell sees.
+- Allow it without prompts with `--allow-tool='shell(copilot-team:*)'`, or `--allow-all-tools`.
+- CLI mode relies on Copilot hooks to deliver messages and track state. Check that your
+  organization allows hooks: after a team session starts, `copilot-team status` should show it
+  as `busy` or `idle`, and `~/.copilot/teams/hooks.log` should hold no errors.
+
+| MCP tool | CLI command |
+|---|---|
+| `spawn_teammate` | `copilot-team spawn ROLE [--done-check CMD] [--branch B] [--base REF] [--agent A] [--model M] [--fresh] TASK…` |
+| `report_done` | `copilot-team report-done SUMMARY…` |
+| `send_message` | `copilot-team send TO_ROLE MESSAGE…` |
+| `broadcast_message` | `copilot-team broadcast MESSAGE…` |
+| `check_inbox` | `copilot-team check-inbox` |
+| `list_teammates` | `copilot-team teammates` |
+| `shutdown_teammate` / `cleanup_team` | `copilot-team shutdown ROLE …` / `copilot-team cleanup …` |
+
+Pass `-` as the text to read it from stdin. Agents use a quoted heredoc for long text, so the
+shell leaves quotes and `$` alone:
+
+```sh
+copilot-team spawn backend --done-check 'pytest -q tests/test_orders.py' - <<'EOF'
+Add GET /orders with pagination. Response shape: {"items": [...], "next": "<cursor>"}.
+EOF
+```
+
+The commands work out who is calling from the team variables that `copilot-team lead` and
+teammate panes set. If those are missing, they fall back to the pane id, then to the teammate
+worktree the command runs in.
+
 ### Recommended one-time setup
 
 **Permissions.** Without these, every teammate asks you about every tool. In
@@ -167,13 +213,16 @@ When you're done, ask the lead to wrap up, or run
 copilot-team lead [--team T] [-- copilot args]   start the lead session for a team
 copilot-team status [--team T] [-w [SEC]] [--json]
 copilot-team log [--team T] [-f] [-n 30]
-copilot-team send <role> <text…> [--team T]      message a teammate as "human"
+copilot-team send <role> <text…> [--team T]      message a teammate: as yourself in a team
+                                                 session, otherwise as "human"
+copilot-team spawn | report-done | broadcast | check-inbox | teammates
+                                                 agent commands for CLI mode (see above)
 copilot-team inbox <role> [--team T]             peek at unread messages (doesn't mark read)
 copilot-team watch                               standalone idle-wake watcher (all teams)
 copilot-team shutdown <role> [--remove-worktree] [--force]
 copilot-team cleanup [--team T] [--remove-worktrees] [--force]
 copilot-team backend                             print the detected backend
-copilot-team install | uninstall [--project DIR] [--dry-run]
+copilot-team install | uninstall [--project DIR] [--dry-run] [--cli]
 ```
 
 ## Configuration
@@ -182,6 +231,7 @@ Settings live in `~/.copilot/teammates.json`, and every key is optional.
 
 | Key | Default | |
 |---|---|---|
+| `interface` | `"mcp"` | `mcp` \| `cli`: how agents reach the team tools ([CLI mode](#if-your-organization-blocks-custom-mcp-servers-cli-mode)). The env var `TEAMMATE_INTERFACE` overrides it. |
 | `backend` | `"auto"` | `auto` \| `herdr` \| `tmux`. The env var `TEAMMATE_BACKEND` overrides it. |
 | `copilot_args` | `[]` | Extra args for teammate sessions (permissions, `--model`, …) |
 | `lead_copilot_args` | `[]` | Extra args for `copilot-team lead` |

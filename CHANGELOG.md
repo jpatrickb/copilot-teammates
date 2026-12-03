@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **CLI mode** (`"interface": "cli"`, or `copilot-team install --cli`) for organizations that limit Copilot to approved MCP servers. Agents run the team tools as `copilot-team` commands through their shell tool: `spawn`, `report-done`, `send`, `broadcast`, `check-inbox`, `teammates`, `shutdown` and `cleanup`.
+  - The lead brief, teammate bootstrap and resume prompts, and wake prompts include the command reference.
+  - `copilot-team lead` runs the idle-wake watcher, which in MCP mode lives in the MCP server.
+  - Text arguments of `-` read stdin, so agents can pass long text through a quoted heredoc.
+- `copilot-team send` run from inside a team session sends as that member, not as "human".
+- A `copilot-team` command run inside a teammate's worktree identifies that teammate even when the team environment variables are missing.
+
+### Changed
+- `wake_prompt` defaults to `null`, which picks the built-in prompt for the current interface. A custom prompt still uses `{count}` and `{role}`.
+
 ## 0.2.0 (2026-12-02)
 
 ### Added

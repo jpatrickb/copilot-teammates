@@ -31,7 +31,7 @@ event. They coordinate only through the shared SQLite database. There's no daemo
 | `team.py` | Orchestration: identity, spawn, messaging, wake-ups, listing, teardown, plus the lead brief and the teammate bootstrap prompt |
 | `hooks.py` | Copilot hook entry point (state machine and inbox delivery) |
 | `mcp_server.py` | Dependency-free stdio MCP server (JSON-RPC 2.0, newline-delimited) and the watcher |
-| `cli.py` | `copilot-team` |
+| `cli.py` | `copilot-team`, including the agent commands of CLI mode (`interface: "cli"`), which call the same handlers as the MCP server. In CLI mode `copilot-team lead` runs the watcher. |
 
 ## Identity
 
@@ -39,9 +39,10 @@ Each process needs to know which team member it belongs to. It works this out in
 
 1. **`TEAMMATE_TEAM_ID` / `TEAMMATE_ROLE`.** The teammate's generated `launch.sh` exports these, and so does `copilot-team lead`. Copilot passes them on to its MCP server and hook processes.
 2. **Pane registry.** `HERDR_PANE_ID` / `TMUX_PANE` is looked up among active members. This covers a lead started with plain `copilot`.
-3. **Fallback (MCP server only).** The team is named after the repository, with role `lead`.
+3. **Worktree (MCP server and CLI only).** An active teammate whose worktree contains the working directory.
+4. **Fallback (MCP server and CLI only).** The team is named after the repository, with role `lead`.
 
-Hooks never take the fallback. A session that isn't part of a team returns immediately.
+Hooks never take steps 3 or 4. A session that isn't part of a team returns immediately.
 
 ## Spawning
 
