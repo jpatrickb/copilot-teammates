@@ -391,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("message", nargs="*")
     s.add_argument("--team")
     s.add_argument("--from", dest="sender", default=None)
-    s.set_defaults(fn=cmd_send)
+    s.set_defaults(fn=cmd_send, text_field="message")
 
     # Agent-facing equivalents of the MCP tools (interface "cli"). TEXT of "-" reads stdin.
     s = sub.add_parser("spawn", help="start a teammate (like spawn_teammate); task text or -")
@@ -403,15 +403,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model")
     s.add_argument("--done-check", dest="done_check")
     s.add_argument("--fresh", action="store_true", help="don't resume the previous conversation")
-    s.set_defaults(fn=cmd_spawn)
+    s.set_defaults(fn=cmd_spawn, text_field="task")
 
     s = sub.add_parser("report-done", help="teammates: run the completion check and report to the lead")
     s.add_argument("summary", nargs="*")
-    s.set_defaults(fn=cmd_report_done)
+    s.set_defaults(fn=cmd_report_done, text_field="summary")
 
     s = sub.add_parser("broadcast", help="message every other teammate")
     s.add_argument("message", nargs="*")
-    s.set_defaults(fn=cmd_broadcast)
+    s.set_defaults(fn=cmd_broadcast, text_field="message")
 
     s = sub.add_parser("check-inbox", help="read your unread messages and mark them read")
     s.set_defaults(fn=cmd_check_inbox)
@@ -462,11 +462,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _parse(parser: argparse.ArgumentParser, argv: list[str] | None) -> argparse.Namespace:
+    """parse_args, except that text after an option (`spawn dev --done-check X -`) joins the
+    command's text argument. Python < 3.12 argparse leaves it unparsed."""
+    a, extra = parser.parse_known_args(argv)
+    field = getattr(a, "text_field", None)
+    if extra and field and not any(x.startswith("-") and x != "-" for x in extra):
+        getattr(a, field).extend(extra)
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    return a
+
+
 def main(argv: list[str] | None = None) -> int:
     if sys.version_info < (3, 10):
         print("copilot-team requires Python 3.10+", file=sys.stderr)
         return 1
-    a = build_parser().parse_args(argv)
+    a = _parse(build_parser(), argv)
     if getattr(a, "copilot_args", None) and a.copilot_args[:1] == ["--"]:
         a.copilot_args = a.copilot_args[1:]
     store = Store()

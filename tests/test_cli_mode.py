@@ -90,6 +90,20 @@ def test_teammate_identified_by_worktree_without_env(repo, fake_adapter, monkeyp
     assert Store().peek_unread("myrepo", "lead")[-1].from_role == "dev"
 
 
+def test_text_after_options_and_unknown_options():
+    a = cli._parse(cli.build_parser(), ["spawn", "dev", "--model", "auto", "do", "it"])
+    assert (a.role, a.model, a.task) == ("dev", "auto", ["do", "it"])
+    a = cli._parse(cli.build_parser(), ["send", "lead", "--from", "qa", "-"])
+    assert (a.sender, a.message) == ("qa", ["-"])
+    for argv in (["spawn", "dev", "--model", "m", "x", "--bogus"], ["status", "extra"]):
+        try:
+            cli._parse(cli.build_parser(), argv)
+        except SystemExit as e:
+            assert e.code == 2
+        else:
+            raise AssertionError(argv)
+
+
 def test_missing_text_is_an_error(repo, fake_adapter, monkeypatch, capsys):
     as_lead(monkeypatch, repo)
     monkeypatch.setattr("sys.stdin", None)
