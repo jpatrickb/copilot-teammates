@@ -6,6 +6,10 @@ import subprocess
 from pathlib import Path
 
 
+# Teammate worktrees always live here, relative to the main repository root.
+WORKTREES_DIR = ".worktrees"
+
+
 class GitError(RuntimeError):
     pass
 
@@ -24,6 +28,35 @@ def repo_root(cwd: str | Path) -> Path:
     if common.name == ".git":
         return common.parent
     return Path(git("rev-parse", "--show-toplevel", cwd=cwd))
+
+
+def worktrees_dir(root: Path) -> Path:
+    return root.resolve() / WORKTREES_DIR
+
+
+def teammate_worktree_path(root: Path, team: str, role: str) -> Path:
+    """The one place a teammate's worktree can be: <repo root>/.worktrees/<team>/<role>."""
+    return worktrees_dir(root) / team / role
+
+
+def exclude_worktrees_dir(root: Path) -> None:
+    """Keep .worktrees/ out of the main checkout's `git status` (and out of `git add -A`)
+    through the repository's local exclude file, which is never committed."""
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root))
+    exclude = common / "info" / "exclude"
+    line = f"/{WORKTREES_DIR}/"
+    text = exclude.read_text() if exclude.exists() else ""
+    if line in text.splitlines():
+        return
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    sep = "" if not text or text.endswith("\n") else "\n"
+    exclude.write_text(f"{text}{sep}# copilot-teammates worktrees\n{line}\n")
+
+
+def _check_location(root: Path, path: Path) -> None:
+    home = worktrees_dir(root)
+    if home not in path.resolve().parents:
+        raise GitError(f"refusing worktree at {path}: teammate worktrees must be inside {home}")
 
 
 def current_branch(cwd: str | Path) -> str:
@@ -59,6 +92,7 @@ def ensure_worktree(root: Path, path: Path, branch: str, base: str | None) -> tu
     doesn't exist. Returns (path, created).
     """
     path = path.resolve()
+    _check_location(root, path)
     existing = list_worktrees(root)
     if path in existing:
         if existing[path] != branch:
@@ -77,6 +111,13 @@ def ensure_worktree(root: Path, path: Path, branch: str, base: str | None) -> tu
     else:
         git("worktree", "add", "-b", branch, str(path), base or "HEAD", cwd=root)
     return path, True
+
+
+def move_worktree(root: Path, old: Path, new: Path) -> None:
+    """Move an existing worktree (from an older layout) to ``new`` inside .worktrees/."""
+    _check_location(root, new)
+    new.resolve().parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "move", str(old), str(new.resolve()), cwd=root)
 
 
 def remove_worktree(root: Path, path: Path, force: bool = False) -> None:

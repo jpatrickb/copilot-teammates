@@ -9,11 +9,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 VALID_BACKENDS = ("auto", "herdr", "tmux")
+VALID_INTERFACES = ("mcp", "cli")
 
 ENV_TEAM = "TEAMMATE_TEAM_ID"
 ENV_ROLE = "TEAMMATE_ROLE"
 ENV_BACKEND = "TEAMMATE_BACKEND"
 ENV_HOME = "TEAMMATE_HOME"  # override state dir (tests, isolated setups)
+ENV_INTERFACE = "TEAMMATE_INTERFACE"
 LEAD_ROLE = "lead"
 
 _NAME_RE = re.compile(r"[^a-z0-9_-]+")
@@ -40,8 +42,10 @@ def state_home() -> Path:
 @dataclass
 class Config:
     backend: str = "auto"
-    # Template for teammate worktrees. Placeholders: {repo_root} {repo_parent} {repo_name} {team} {role}
-    worktree_root: str = "{repo_parent}/.worktrees/{repo_name}/{team}/{role}"
+    # How agents reach the team tools: "mcp" (the teammates MCP server) or "cli" (shell
+    # commands of `copilot-team`, for setups where policy blocks custom MCP servers).
+    interface: str = "mcp"
+    # Teammate worktrees are always <repo root>/.worktrees/<team>/<role> (not configurable).
     # Branch created for each teammate when spawn_teammate gets no branch.
     branch_template: str = "teammates/{team}/{role}"
     copilot_command: str = "copilot"
@@ -65,10 +69,8 @@ class Config:
     watcher_interval_sec: float = 3.0
     # Don't send a second wake prompt to the same idle teammate within this window.
     wake_cooldown_sec: float = 45.0
-    wake_prompt: str = (
-        "You have {count} new teammate message(s). Call the check_inbox tool, "
-        "act on the messages, then continue your task."
-    )
+    # Prompt typed into an idle teammate's pane ({count}, {role}). None = built-in default.
+    wake_prompt: str | None = None
     # Max bytes of messages inlined by postToolUse (Copilot caps additionalContext at 10 KB).
     inline_budget_bytes: int = 8000
     remove_worktrees_on_cleanup: bool = False
@@ -95,6 +97,12 @@ class Config:
         cfg.backend = cfg.backend.lower()
         if cfg.backend not in VALID_BACKENDS:
             raise ValueError(f"backend must be one of {VALID_BACKENDS}, got {cfg.backend!r}")
+        env_interface = os.environ.get(ENV_INTERFACE)
+        if env_interface:
+            cfg.interface = env_interface
+        cfg.interface = cfg.interface.lower()
+        if cfg.interface not in VALID_INTERFACES:
+            raise ValueError(f"interface must be one of {VALID_INTERFACES}, got {cfg.interface!r}")
         if not isinstance(cfg.roles, dict) or not all(
             isinstance(v, dict) and isinstance(v.get("copilot_args", []), list)
             for v in cfg.roles.values()
@@ -102,6 +110,18 @@ class Config:
             raise ValueError(f"{path}: roles must map role names to objects "
                              '({"agent": ..., "model": ..., "copilot_args": [...]})')
         return cfg
+
+    @property
+    def cli(self) -> bool:
+        return self.interface == "cli"
+
+    def wake_text(self, count: int, role: str) -> str:
+        if self.wake_prompt:
+            return self.wake_prompt.format(count=count, role=role)
+        how = ("Run `copilot-team check-inbox` in your shell" if self.cli
+               else "Call the check_inbox tool")
+        return (f"You have {count} new teammate message(s). {how}, act on the messages, "
+                "then continue your task.")
 
     def role_config(self, role: str) -> dict:
         """Settings for ``role`` (an already-slugified name); keys are matched slugified."""

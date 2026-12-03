@@ -88,14 +88,16 @@ def test_env_lead_is_registered_and_briefed_at_session_start(monkeypatch, repo, 
     monkeypatch.setenv("TEAMMATE_TEAM_ID", "crew")
     monkeypatch.setenv("TEAMMATE_ROLE", "lead")
     out = handle("sessionStart", {"source": "new", "cwd": str(repo)}, s, Config(mirror_herdr_state=False))
-    assert 'lead ("first mate") of Copilot team "crew"' in out["additionalContext"]
+    assert 'You are the lead of Copilot team "crew"' in out["additionalContext"]
+    assert "first mate" not in out["additionalContext"].lower()
+    assert "captain" not in out["additionalContext"].lower()
     assert "never answer prompts" in out["additionalContext"].lower() or \
         "Never answer prompts" in out["additionalContext"]
     m = s.get_member("crew", "lead")
     assert m.active and m.state == "idle"
-    custom = Config(mirror_herdr_state=False, lead_instructions="Captain's mate for {team_id} {x}")
+    custom = Config(mirror_herdr_state=False, lead_instructions="Custom brief for {team_id} {x}")
     out = handle("sessionStart", {"source": "resume", "cwd": str(repo)}, s, custom)
-    assert out["additionalContext"] == "Captain's mate for crew {x}"
+    assert out["additionalContext"] == "Custom brief for crew {x}"
 
 
 def test_teammate_env_without_registration_stays_silent(monkeypatch):

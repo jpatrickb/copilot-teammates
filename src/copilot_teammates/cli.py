@@ -7,7 +7,10 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -15,7 +18,7 @@ from .adapters import AdapterError, detect_backend
 from .config import ENV_ROLE, ENV_TEAM, LEAD_ROLE, Config, copilot_home, slugify
 from .hooks import EVENTS
 from .store import KIND_LABELS, Store
-from .team import Identity, Team, TeamError, resolve_identity
+from .team import Identity, Team, TeamError, find_member_by_worktree, resolve_identity
 
 HOOK_FILE_NAME = "copilot-teammates.json"
 MCP_SERVER_NAME = "teammates"
@@ -118,9 +121,57 @@ def cmd_log(store: Store, cfg: Config, a) -> int:
         return 0
 
 
+def _text(words: list[str], what: str) -> str:
+    """Text from the command line, or from stdin when it's "-" or missing (heredocs)."""
+    if words and words != ["-"]:
+        return " ".join(words)
+    if sys.stdin is None or sys.stdin.isatty():
+        raise TeamError(f"no {what} given: pass it as arguments, or pass - and pipe it on stdin")
+    return sys.stdin.read()
+
+
+def _agent_call(tool: str, args: dict) -> int:
+    """Run a team tool exactly as the MCP server would, as the calling Copilot session."""
+    from .mcp_server import Server
+    print(json.dumps(Server().call_tool(tool, args), indent=2))
+    return 0
+
+
+def _in_team_session(store: Store) -> bool:
+    cwd = os.getcwd()
+    return (resolve_identity(store, cwd, derive=False) is not None
+            or find_member_by_worktree(store, cwd) is not None)
+
+
+def cmd_spawn(store: Store, cfg: Config, a) -> int:
+    return _agent_call("spawn_teammate", {
+        "role": a.role, "task": _text(a.task, "task"), "branch": a.branch, "base": a.base,
+        "agent": a.agent, "model": a.model, "resume": not a.fresh, "done_check": a.done_check})
+
+
+def cmd_report_done(store: Store, cfg: Config, a) -> int:
+    return _agent_call("report_done", {"summary": _text(a.summary, "summary")})
+
+
+def cmd_broadcast(store: Store, cfg: Config, a) -> int:
+    return _agent_call("broadcast_message", {"message": _text(a.message, "message")})
+
+
+def cmd_check_inbox(store: Store, cfg: Config, a) -> int:
+    return _agent_call("check_inbox", {})
+
+
+def cmd_teammates(store: Store, cfg: Config, a) -> int:
+    return _agent_call("list_teammates", {})
+
+
 def cmd_send(store: Store, cfg: Config, a) -> int:
-    team = _team(store, cfg, a.team, role=a.sender)
-    print(json.dumps(team.send_message(a.to, " ".join(a.message)), indent=2))
+    text = _text(a.message, "message")
+    if a.sender is None and a.team is None and _in_team_session(store):
+        # Run from a teammate's or the lead's shell: send as that member.
+        return _agent_call("send_message", {"to_role": a.to, "message": text})
+    team = _team(store, cfg, a.team, role=a.sender or "human")
+    print(json.dumps(team.send_message(a.to, text), indent=2))
     return 0
 
 
@@ -181,8 +232,33 @@ def cmd_lead(store: Store, cfg: Config, a) -> int:
         print(f"{cfg.copilot_command!r} not found on PATH", file=sys.stderr)
         return 127
     print(f"team {team_id}: launching {' '.join(map(shlex.quote, args))}", file=sys.stderr)
-    os.execvpe(exe, args, env)
-    return 0  # unreachable
+    if not (cfg.cli and cfg.watcher):
+        os.execvpe(exe, args, env)
+        return 0  # unreachable
+    # Without the MCP server there's no watcher thread in the lead, so run it here.
+    stop = threading.Event()
+    threading.Thread(target=_watch_team, args=(cfg, team_id, stop), daemon=True).start()
+    proc = subprocess.Popen([exe, *args[1:]], env=env)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C belongs to Copilot
+    try:
+        return proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        stop.set()
+
+
+def _watch_team(cfg: Config, team_id: str, stop: threading.Event) -> None:
+    while not stop.wait(cfg.watcher_interval_sec):
+        store = Store()
+        try:
+            t = store.get_team(team_id)
+            if t:
+                Team(store, cfg, Identity(team_id, "watcher", None, False),
+                     backend=t["backend"]).watch_once()
+        except Exception:
+            pass  # never disturb the lead's terminal; the next tick retries
+        finally:
+            store.close()
 
 
 def _source_path() -> str | None:
@@ -226,6 +302,8 @@ def _write_json(path: Path, data: dict, dry: bool) -> None:
 
 
 def cmd_install(store: Store, cfg: Config, a) -> int:
+    if a.cli:
+        return _install_cli(a)
     if a.project:
         root = Path(a.project).resolve()
         hooks_path = root / ".github" / "hooks" / HOOK_FILE_NAME
@@ -246,6 +324,33 @@ def cmd_install(store: Store, cfg: Config, a) -> int:
         print("\nRestart Copilot CLI sessions to pick up the hooks and MCP server.")
         if a.project:
             print("Project hooks and .mcp.json only load in trusted folders.")
+    return 0
+
+
+def _install_cli(a) -> int:
+    """Hooks only, and agents use `copilot-team` commands instead of the MCP server."""
+    if a.project:
+        print("--cli writes your user config (~/.copilot); it can't be combined with --project",
+              file=sys.stderr)
+        return 2
+    _write_json(copilot_home() / "hooks" / HOOK_FILE_NAME, hook_config(), a.dry_run)
+    cfg_path = copilot_home() / "teammates.json"
+    data: dict = {"backend": "auto", "copilot_args": []}
+    if cfg_path.exists():
+        data = json.loads(cfg_path.read_text() or "{}")
+    data["interface"] = "cli"
+    _write_json(cfg_path, data, a.dry_run)
+    mcp_path = copilot_home() / "mcp-config.json"
+    if mcp_path.exists():
+        mcp = json.loads(mcp_path.read_text() or "{}")
+        if mcp.get("mcpServers", {}).pop(MCP_SERVER_NAME, None) is not None:
+            _write_json(mcp_path, mcp, a.dry_run)
+    if not a.dry_run:
+        print("\nCLI mode: agents run `copilot-team` through their shell tool, so it must be on the\n"
+              "PATH Copilot sees. Allow it without prompts with --allow-tool='shell(copilot-team:*)'\n"
+              "(or --allow-all-tools). Restart Copilot CLI sessions to pick up the hooks.")
+        if not shutil.which("copilot-team"):
+            print("warning: copilot-team is not on your PATH", file=sys.stderr)
     return 0
 
 
@@ -280,12 +385,39 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-f", "--follow", action="store_true")
     s.set_defaults(fn=cmd_log)
 
-    s = sub.add_parser("send", help="send a message to a teammate as a human")
+    s = sub.add_parser("send", help="send a message to a teammate (as yourself inside a team "
+                                    "session, otherwise as \"human\"); - reads stdin")
     s.add_argument("to")
-    s.add_argument("message", nargs="+")
+    s.add_argument("message", nargs="*")
     s.add_argument("--team")
-    s.add_argument("--from", dest="sender", default="human")
-    s.set_defaults(fn=cmd_send)
+    s.add_argument("--from", dest="sender", default=None)
+    s.set_defaults(fn=cmd_send, text_field="message")
+
+    # Agent-facing equivalents of the MCP tools (interface "cli"). TEXT of "-" reads stdin.
+    s = sub.add_parser("spawn", help="start a teammate (like spawn_teammate); task text or -")
+    s.add_argument("role")
+    s.add_argument("task", nargs="*")
+    s.add_argument("--branch")
+    s.add_argument("--base")
+    s.add_argument("--agent")
+    s.add_argument("--model")
+    s.add_argument("--done-check", dest="done_check")
+    s.add_argument("--fresh", action="store_true", help="don't resume the previous conversation")
+    s.set_defaults(fn=cmd_spawn, text_field="task")
+
+    s = sub.add_parser("report-done", help="teammates: run the completion check and report to the lead")
+    s.add_argument("summary", nargs="*")
+    s.set_defaults(fn=cmd_report_done, text_field="summary")
+
+    s = sub.add_parser("broadcast", help="message every other teammate")
+    s.add_argument("message", nargs="*")
+    s.set_defaults(fn=cmd_broadcast, text_field="message")
+
+    s = sub.add_parser("check-inbox", help="read your unread messages and mark them read")
+    s.set_defaults(fn=cmd_check_inbox)
+
+    s = sub.add_parser("teammates", help="list your team as JSON (like list_teammates)")
+    s.set_defaults(fn=cmd_teammates)
 
     s = sub.add_parser("inbox", help="peek at a teammate's unread messages (does not mark read)")
     s.add_argument("role")
@@ -324,15 +456,29 @@ def build_parser() -> argparse.ArgumentParser:
                        help="write .github/hooks + .mcp.json in DIR instead of ~/.copilot")
         if name == "install":
             s.add_argument("--dry-run", action="store_true")
+            s.add_argument("--cli", action="store_true",
+                           help="no MCP server: install hooks and set interface=cli")
         s.set_defaults(fn=fn)
     return p
+
+
+def _parse(parser: argparse.ArgumentParser, argv: list[str] | None) -> argparse.Namespace:
+    """parse_args, except that text after an option (`spawn dev --done-check X -`) joins the
+    command's text argument. Python < 3.12 argparse leaves it unparsed."""
+    a, extra = parser.parse_known_args(argv)
+    field = getattr(a, "text_field", None)
+    if extra and field and not any(x.startswith("-") and x != "-" for x in extra):
+        getattr(a, field).extend(extra)
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    return a
 
 
 def main(argv: list[str] | None = None) -> int:
     if sys.version_info < (3, 10):
         print("copilot-team requires Python 3.10+", file=sys.stderr)
         return 1
-    a = build_parser().parse_args(argv)
+    a = _parse(build_parser(), argv)
     if getattr(a, "copilot_args", None) and a.copilot_args[:1] == ["--"]:
         a.copilot_args = a.copilot_args[1:]
     store = Store()

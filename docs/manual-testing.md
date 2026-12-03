@@ -8,9 +8,9 @@ format, which forces the two teammates to message each other. A full run takes a
 
 ```sh
 copilot-team install
-mkdir -p ~/code/.worktrees && (cd ~/code/.worktrees && copilot)   # trust + remember, /exit
 mkdir ~/code/compliment && cd ~/code/compliment
 git init -b main && echo "# compliment" > README.md && git add . && git commit -m init
+copilot   # trust + remember this folder (teammate worktrees go in .worktrees/ inside it), /exit
 ```
 
 Use the permissions from the README's *Recommended one-time setup*.

@@ -31,7 +31,7 @@ event. They coordinate only through the shared SQLite database. There's no daemo
 | `team.py` | Orchestration: identity, spawn, messaging, wake-ups, listing, teardown, plus the lead brief and the teammate bootstrap prompt |
 | `hooks.py` | Copilot hook entry point (state machine and inbox delivery) |
 | `mcp_server.py` | Dependency-free stdio MCP server (JSON-RPC 2.0, newline-delimited) and the watcher |
-| `cli.py` | `copilot-team` |
+| `cli.py` | `copilot-team`, including the agent commands of CLI mode (`interface: "cli"`), which call the same handlers as the MCP server. In CLI mode `copilot-team lead` runs the watcher. |
 
 ## Identity
 
@@ -39,15 +39,16 @@ Each process needs to know which team member it belongs to. It works this out in
 
 1. **`TEAMMATE_TEAM_ID` / `TEAMMATE_ROLE`.** The teammate's generated `launch.sh` exports these, and so does `copilot-team lead`. Copilot passes them on to its MCP server and hook processes.
 2. **Pane registry.** `HERDR_PANE_ID` / `TMUX_PANE` is looked up among active members. This covers a lead started with plain `copilot`.
-3. **Fallback (MCP server only).** The team is named after the repository, with role `lead`.
+3. **Worktree (MCP server and CLI only).** An active teammate whose worktree contains the working directory.
+4. **Fallback (MCP server and CLI only).** The team is named after the repository, with role `lead`.
 
-Hooks never take the fallback. A session that isn't part of a team returns immediately.
+Hooks never take steps 3 or 4. A session that isn't part of a team returns immediately.
 
 ## Spawning
 
 `spawn_teammate(role, task, branch?, base?, agent?, model?, resume?, done_check?)` (the member row records `base` and `done_check` for `report_done`):
 
-1. Creates or reuses a worktree at `worktree_root` on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
+1. Creates or reuses a worktree at `<repo root>/.worktrees/<team>/<role>` (fixed; `worktree.py` refuses any path outside `.worktrees/`, and adds `/.worktrees/` to `.git/info/exclude`) on `branch`, which defaults to `teammates/<team>/<role>` and is branched from `base`, the caller's current branch.
 2. Writes `bootstrap.md` (role, team, worktree, task, protocol) and `launch.sh` to `~/.copilot/teams/<team>/members/<role>/`.
 3. Opens a pane, through `herdr pane split … --no-focus` or `tmux split-window -d`, and runs `sh launch.sh`. The script exports the identity variables and runs `exec copilot <copilot_args> <roles[role].copilot_args> [--agent A] [--model M] -i "$(cat bootstrap.md)"`. Agent and model come from the spawn arguments, then `roles[role]`, then (model only) `default_model`, and are stored on the member row. The prompt goes through a file because Herdr refuses to send commands longer than the terminal's line-input limit (small on macOS).
 4. Places the pane: the first teammate splits right of the lead, and later ones stack below the newest teammate.
